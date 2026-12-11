@@ -1,0 +1,480 @@
+"""Shared helpers: safe command execution, flag hunting, reporting."""
+
+import base64
+import binascii
+import codecs
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+
+DEFAULT_PREFIXES = ["flag", "ctf", "htb", "thm", "picoctf", "ductf", "csawctf"]
+
+# ---------------------------------------------------------------------------
+# Terminal output
+# ---------------------------------------------------------------------------
+
+_USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+_print_lock = threading.Lock()
+
+
+def _c(code, text):
+    return f"\033[{code}m{text}\033[0m" if _USE_COLOR else text
+
+
+def info(msg):
+    with _print_lock:
+        print(_c("36", "[*]"), msg)
+
+
+def good(msg):
+    with _print_lock:
+        print(_c("32", "[+]"), msg)
+
+
+def warn(msg):
+    with _print_lock:
+        print(_c("33", "[!]"), msg)
+
+
+def bad(msg):
+    with _print_lock:
+        print(_c("31", "[-]"), msg)
+
+
+# ---------------------------------------------------------------------------
+# Flag hunting
+# ---------------------------------------------------------------------------
+
+
+def build_flag_regex(prefixes=None, custom_regex=None):
+    """Compile the flag regex (str) and its bytes twin.
+
+    `prefixes` are matched case-insensitively and followed by {...}.
+    `custom_regex` replaces the prefix-based regex entirely.
+    """
+    if custom_regex:
+        pattern = custom_regex
+    else:
+        prefixes = prefixes or DEFAULT_PREFIXES
+        alt = "|".join(re.escape(p) for p in prefixes)
+        pattern = r"(?i)(?:%s)\{[^\s{}]{1,200}\}" % alt
+    return re.compile(pattern), re.compile(pattern.encode())
+
+
+_B64_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+_B64URL_RE = re.compile(r"[A-Za-z0-9_\-]{16,}={0,2}")
+_HEX_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){8,}\b")
+_B32_RE = re.compile(r"\b[A-Z2-7]{16,}={0,6}")
+
+
+def _printable_ratio(data):
+    if not data:
+        return 0
+    ok = sum(1 for b in data if 32 <= b < 127 or b in (9, 10, 13))
+    return ok / len(data)
+
+
+def _decode_candidates(text):
+    """Yield (encoding, decoded_text) for encoded blobs found in text."""
+    seen = set()
+
+    def emit(kind, raw):
+        if raw and raw not in seen and _printable_ratio(raw) > 0.85:
+            seen.add(raw)
+            return (kind, raw.decode("latin-1"))
+        return None
+
+    for m in _B64_RE.finditer(text):
+        s = m.group(0)
+        try:
+            r = emit("base64", base64.b64decode(s + "=" * (-len(s) % 4)))
+            if r:
+                yield r
+        except (binascii.Error, ValueError):
+            pass
+    for m in _B64URL_RE.finditer(text):
+        s = m.group(0)
+        if "-" not in s and "_" not in s:
+            continue
+        try:
+            r = emit("base64url", base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
+            if r:
+                yield r
+        except (binascii.Error, ValueError):
+            pass
+    for m in _HEX_RE.finditer(text):
+        try:
+            r = emit("hex", bytes.fromhex(m.group(0)))
+            if r:
+                yield r
+        except ValueError:
+            pass
+    for m in _B32_RE.finditer(text):
+        s = m.group(0)
+        try:
+            r = emit("base32", base64.b32decode(s + "=" * (-len(s) % 8)))
+            if r:
+                yield r
+        except (binascii.Error, ValueError):
+            pass
+
+
+def hunt_text(text, flag_re, source, depth=2):
+    """Return a list of findings {flag, source, encoding} found in text.
+
+    Looks for the flag in clear, rot13, reversed, and inside base64 / base64url /
+    hex / base32 blobs (recursively up to `depth` layers).
+    """
+    found = []
+
+    def add(flag, enc):
+        found.append({"flag": flag, "source": source, "encoding": enc})
+
+    for m in flag_re.finditer(text):
+        add(m.group(0), "plain")
+    for m in flag_re.finditer(codecs.encode(text, "rot13")):
+        add(m.group(0), "rot13")
+    for m in flag_re.finditer(text[::-1]):
+        add(m.group(0), "reversed")
+
+    if depth > 0:
+        for enc, decoded in _decode_candidates(text):
+            for f in hunt_text(decoded, flag_re, source, depth - 1):
+                f["encoding"] = enc if f["encoding"] == "plain" else f"{enc}>{f['encoding']}"
+                found.append(f)
+    return found
+
+
+def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024):
+    """Stream a (possibly huge) file and search the flag in ASCII and UTF-16LE.
+
+    Works on multi-GB memory dumps without loading them in RAM.
+    """
+    source = source or path
+    found = []
+    seen = set()
+    # Build a UTF-16LE version of the regex by searching on bytes with \x00 removed
+    # from candidate windows. Simpler & robust: decode utf-16le windows separately.
+    overlap = 512
+    try:
+        with open(path, "rb") as fh:
+            prev = b""
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                data = prev + chunk
+                for m in flag_re_bytes.finditer(data):
+                    v = m.group(0).decode("latin-1")
+                    if v not in seen:
+                        seen.add(v)
+                        found.append({"flag": v, "source": source, "encoding": "ascii"})
+                for align in (0, 1):
+                    try:
+                        u = data[align:].decode("utf-16le", errors="ignore").encode("latin-1", errors="ignore")
+                    except Exception:
+                        continue
+                    for m in flag_re_bytes.finditer(u):
+                        v = m.group(0).decode("latin-1")
+                        if v not in seen:
+                            seen.add(v)
+                            found.append({"flag": v, "source": source, "encoding": "utf-16le"})
+                prev = data[-overlap:]
+    except OSError as e:
+        warn(f"Cannot read {path}: {e}")
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Hashing / file helpers
+# ---------------------------------------------------------------------------
+
+
+def hashes(path):
+    md5, sha1, sha256 = hashlib.md5(), hashlib.sha1(), hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            md5.update(chunk)
+            sha1.update(chunk)
+            sha256.update(chunk)
+    return {"md5": md5.hexdigest(), "sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
+
+
+def safe_name(s):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", s)[:120] or "out"
+
+
+def which(tool):
+    return shutil.which(tool)
+
+
+# ---------------------------------------------------------------------------
+# Analysis context
+# ---------------------------------------------------------------------------
+
+
+class Context:
+    """Holds options, output directory and accumulated findings for one target."""
+
+    def __init__(self, target, module, out_root="reports", timeout=300,
+                 prefixes=None, flag_regex=None, extract=True, wordlist=None,
+                 jobs=4, quiet=False):
+        self.target = os.path.abspath(target)
+        self.module = module
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.outdir = os.path.abspath(
+            os.path.join(out_root, f"{module}_{safe_name(os.path.basename(target))}_{stamp}"))
+        os.makedirs(self.outdir, exist_ok=True)
+        self.timeout = timeout
+        self.flag_re, self.flag_re_bytes = build_flag_regex(prefixes, flag_regex)
+        self.extract = extract
+        self.wordlist = wordlist
+        self.jobs = max(1, jobs)
+        self.quiet = quiet
+        self.flags = []
+        self.notes = []
+        self.artifacts = []
+        self.tools = {}  # tool label -> status
+        self._lock = threading.Lock()
+        self.started = time.time()
+
+    # -- paths -------------------------------------------------------------
+    def path(self, *parts):
+        p = os.path.join(self.outdir, *parts)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        return p
+
+    def subdir(self, name):
+        p = os.path.join(self.outdir, name)
+        os.makedirs(p, exist_ok=True)
+        return p
+
+    # -- findings ----------------------------------------------------------
+    def add_flags(self, findings):
+        with self._lock:
+            known = {(f["flag"], f["source"]) for f in self.flags}
+            for f in findings:
+                key = (f["flag"], f["source"])
+                if key not in known:
+                    known.add(key)
+                    self.flags.append(f)
+                    good(f"FLAG? {f['flag']}  ({f['encoding']} in {f['source']})")
+
+    def note(self, msg):
+        with self._lock:
+            self.notes.append(msg)
+        info(msg)
+
+    def artifact(self, path, desc=""):
+        with self._lock:
+            self.artifacts.append({"path": path, "desc": desc})
+
+    def hunt(self, text, source):
+        self.add_flags(hunt_text(text, self.flag_re, source))
+
+    def hunt_path(self, path, source=None, decode_max=5 * 1024 * 1024):
+        """Raw ASCII/UTF-16 hunt on any file, plus decoders on small files."""
+        source = source or os.path.relpath(path, self.outdir)
+        self.add_flags(hunt_file(path, self.flag_re_bytes, source=source))
+        try:
+            if os.path.getsize(path) <= decode_max:
+                with open(path, "rb") as fh:
+                    self.hunt(fh.read().decode("latin-1"), source)
+        except OSError:
+            pass
+
+    # -- command execution ---------------------------------------------------
+    def run(self, label, argv, outfile=None, timeout=None, cwd=None, hunt=True,
+            input_data=None):
+        """Run argv (list, no shell), save stdout+stderr, hunt flags.
+
+        Returns (returncode, stdout_text). Missing tools are recorded and skipped.
+        """
+        exe = argv[0]
+        if not which(exe) and not os.path.isfile(exe):
+            with self._lock:
+                self.tools[label] = f"missing ({exe})"
+            warn(f"{label}: '{exe}' not installed, skipped")
+            return None, ""
+        timeout = timeout or self.timeout
+        if not self.quiet:
+            info(f"{label}: {' '.join(argv)}")
+        try:
+            proc = subprocess.run(argv, capture_output=True, timeout=timeout, cwd=cwd,
+                                  input=input_data, stdin=None if input_data is not None
+                                  else subprocess.DEVNULL)
+            out = proc.stdout.decode("utf-8", errors="replace")
+            err = proc.stderr.decode("utf-8", errors="replace")
+            rc = proc.returncode
+            status = "ok" if rc == 0 else f"exit {rc}"
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or b"").decode("utf-8", errors="replace")
+            err = f"TIMEOUT after {timeout}s"
+            rc = -1
+            status = "timeout"
+            warn(f"{label}: timeout after {timeout}s (partial output kept)")
+        with self._lock:
+            self.tools[label] = status
+        if outfile:
+            with open(self.path(outfile), "w", encoding="utf-8") as fh:
+                fh.write(f"$ {' '.join(argv)}\n\n{out}")
+                if err.strip():
+                    fh.write(f"\n--- stderr ---\n{err}")
+        if hunt:
+            self.hunt(out, outfile or label)
+        return rc, out
+
+    # -- reporting -----------------------------------------------------------
+    def write_summary(self):
+        elapsed = round(time.time() - self.started, 1)
+        data = {
+            "target": self.target,
+            "module": self.module,
+            "elapsed_seconds": elapsed,
+            "flags": self.flags,
+            "notes": self.notes,
+            "artifacts": self.artifacts,
+            "tools": self.tools,
+        }
+        with open(self.path("summary.json"), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+
+        lines = [f"# {self.module} report: {os.path.basename(self.target)}", "",
+                 f"- Target: `{self.target}`", f"- Duration: {elapsed}s", ""]
+        lines.append("## Flag candidates")
+        if self.flags:
+            for f in self.flags:
+                lines.append(f"- `{f['flag']}`: {f['encoding']} in `{f['source']}`")
+        else:
+            lines.append("- none found automatically")
+        lines += ["", "## Notes"] + ([f"- {n}" for n in self.notes] or ["- none"])
+        lines += ["", "## Extracted artifacts"]
+        lines += [f"- `{a['path']}` {a['desc']}" for a in self.artifacts] or ["- none"]
+        lines += ["", "## Tools", "| tool | status |", "|---|---|"]
+        lines += [f"| {k} | {v} |" for k, v in sorted(self.tools.items())]
+        with open(self.path("summary.md"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+        print()
+        good(f"Report: {self.outdir}/summary.md  ({elapsed}s)")
+        if self.flags:
+            uniq = []
+            for f in self.flags:
+                if f["flag"] not in uniq:
+                    uniq.append(f["flag"])
+            good("Flag candidates:")
+            for u in uniq:
+                print("    " + _c("1;32", u))
+        else:
+            warn("No flag found automatically: check the notes and raw outputs.")
+        missing = [k for k, v in self.tools.items() if v.startswith("missing")]
+        if missing:
+            warn("Missing tools: " + ", ".join(sorted(missing)))
+        return data
+
+
+def add_common_args(parser):
+    parser.add_argument("-o", "--out", default="reports", help="report root directory (default: reports)")
+    parser.add_argument("-p", "--prefix", action="append",
+                        help="flag prefix, repeatable (e.g. -p shellmates). Default: flag, ctf, htb, ...")
+    parser.add_argument("-r", "--regex", help="custom flag regex (overrides --prefix)")
+    parser.add_argument("-t", "--timeout", type=int, default=300, help="per-tool timeout in seconds (default 300)")
+    parser.add_argument("-j", "--jobs", type=int, default=4, help="parallel jobs (default 4)")
+    parser.add_argument("-w", "--wordlist", help="wordlist for stegseek / brute force (default: rockyou if found)")
+    parser.add_argument("--no-extract", action="store_true", help="do not extract/carve files")
+    parser.add_argument("-q", "--quiet", action="store_true", help="do not print every command")
+    return parser
+
+
+def context_from_args(args, target, module):
+    return Context(target, module, out_root=args.out, timeout=args.timeout,
+                   prefixes=[p for p in (args.prefix or []) if p] or None,
+                   flag_regex=args.regex, extract=not args.no_extract,
+                   wordlist=args.wordlist, jobs=args.jobs, quiet=args.quiet)
+
+
+def find_wordlist(explicit=None):
+    candidates = [explicit] if explicit else []
+    candidates += [
+        "/usr/share/wordlists/rockyou.txt",
+        "/usr/share/wordlists/rockyou.txt.gz",
+        os.path.expanduser("~/wordlists/rockyou.txt"),
+        "/opt/homebrew/share/wordlists/rockyou.txt",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and not c.endswith(".gz"):
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Portable strings (BSD/macOS `strings` has no UTF-16 support)
+# ---------------------------------------------------------------------------
+
+_ASCII_STR = re.compile(rb"[\x20-\x7e\t]{%d,}")
+_UTF16_STR = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}")
+
+
+def extract_strings(path, out_ascii, out_utf16, min_len=6, max_bytes=None,
+                    chunk_size=16 * 1024 * 1024):
+    """Write ASCII and UTF-16LE strings of `path` to two files. Returns counts."""
+    a_re = re.compile(_ASCII_STR.pattern % min_len)
+    u_re = re.compile(_UTF16_STR.pattern % min_len)
+    n_a = n_u = 0
+    read = 0
+    with open(path, "rb") as fh, open(out_ascii, "w", encoding="latin-1") as fa, \
+            open(out_utf16, "w", encoding="latin-1") as fu:
+        tail = b""
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            read += len(chunk)
+            data = tail + chunk
+            # carry a possibly unfinished trailing string over to the next chunk
+            m = re.search(rb"[\x20-\x7e\t\x00]{1,4096}\Z", data)
+            cut = m.start() if m else len(data)
+            body, tail = data[:cut], data[cut:]
+            for m in a_re.finditer(body):
+                fa.write(m.group(0).decode("latin-1") + "\n")
+                n_a += 1
+            for m in u_re.finditer(body):
+                fu.write(m.group(0).decode("utf-16le", errors="replace") + "\n")
+                n_u += 1
+            if max_bytes and read >= max_bytes:
+                break
+        for m in a_re.finditer(tail):
+            fa.write(m.group(0).decode("latin-1") + "\n")
+            n_a += 1
+        for m in u_re.finditer(tail):
+            fu.write(m.group(0).decode("utf-16le", errors="replace") + "\n")
+            n_u += 1
+    return n_a, n_u
+
+
+def hunt_dir(ctx, directory, label, max_size=512 * 1024 * 1024):
+    """Hunt flags in every file below `directory` (e.g. carved/extracted files)."""
+    count = 0
+    for root, _dirs, files in os.walk(directory):
+        for name in files:
+            p = os.path.join(root, name)
+            try:
+                if os.path.islink(p) or os.path.getsize(p) > max_size:
+                    continue
+            except OSError:
+                continue
+            count += 1
+            ctx.hunt_path(p)
+            # names can hold the flag too
+            ctx.hunt(name, f"{label} filename")
+    if count:
+        ctx.note(f"{label}: {count} file(s) extracted to {os.path.relpath(directory, ctx.outdir)}/")
+        ctx.artifact(directory, f"({label}, {count} files)")
+    return count

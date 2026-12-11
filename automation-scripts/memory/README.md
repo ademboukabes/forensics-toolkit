@@ -2,19 +2,22 @@
 
 ## script: memory_scan.py
 
-This script automates memory dump analysis using Volatility 3.
+Volatility 3 automation.
 
 ### Features
-- Process listing (`pslist`)
-- Network connection scanning (`netscan`)
-- Command line history (`cmdline`)
+- OS detection (`windows.info`, then `banners` for Linux / macOS)
+- ~20 Windows plugins (pslist, pstree, psscan, cmdline, netscan, filescan, malfind,
+  hashdump, lsadump, cachedump, envars, svcscan, hivelist, userassist, consoles...)
+  or the Linux / macOS equivalents, run in parallel (`-j`)
+- Plugin names resolved against the installed Volatility version
+- Suspicious process summary, `powershell -enc` payloads decoded
+- User files seen by `filescan` (Desktop, Documents, Downloads...) dumped with `dumpfiles`
+- Raw dump streamed for flags in ASCII and UTF-16LE
 
 ### Usage
-From the project root:
 ```bash
-python automation-scripts/memory/memory_scan.py <path_to_memory_dump>
+python automation-scripts/memory/memory_scan.py <dump> [-j 6] [--vol "python3 vol.py"]
 ```
 
 ### Dependencies
-- Volatility 3 (`vol` command in PATH)
-- Python 3
+Volatility 3 (`vol` in PATH, or the `volatility3` Python package)

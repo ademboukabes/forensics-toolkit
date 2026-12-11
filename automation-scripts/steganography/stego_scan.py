@@ -1,27 +1,211 @@
-import subprocess, sys, os
+#!/usr/bin/env python3
+"""Steganography triage for images and audio.
 
-if len(sys.argv) < 2:
-    print("Usage: python stego_scan.py <image_file>")
-    sys.exit(1)
+- Metadata (exiftool), structure checks (pngcheck), trailing data after
+  PNG IEND / JPEG EOI / GIF trailer.
+- binwalk scan + extraction, zsteg -a (PNG/BMP).
+- steghide with an empty password, stegseek seed check + wordlist crack (JPEG/BMP/WAV/AU).
+- Bit-plane images and raw LSB streams (needs Pillow), audio spectrogram (sox).
+- Flag hunting everywhere.
+"""
 
-img = sys.argv[1]
-out = "reports/stego"
-os.makedirs(out, exist_ok=True)
+import argparse
+import os
+import struct
+import sys
 
-cmds = [
-    f"strings {img}",
-    f"exiftool {img}",
-    f"binwalk {img}",
-    f"steghide extract -sf {img} -p ''"
-]
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-output_file = f"{out}/stego_report.txt"
-print(f"Scanning image {img} with multiple tools...")
+from common.utils import (add_common_args, context_from_args, extract_strings,  # noqa: E402
+                          find_wordlist, hunt_dir, warn)
 
-with open(output_file,"w") as f:
-    for c in cmds:
-        print(f"Running: {c}")
-        f.write(f"\n[+] {c}\n")
-        f.write(subprocess.getoutput(c))
+STEGHIDE_EXT = {"jpg", "jpeg", "bmp", "wav", "au"}
+ZSTEG_EXT = {"png", "bmp"}
+LSB_MAX_PIXELS = 1_000_000
+AUDIO_EXT = {"wav", "mp3", "flac", "ogg", "au", "aiff", "m4a"}
 
-print(f"Stego report generated at {output_file}")
+
+def kind(path):
+    with open(path, "rb") as fh:
+        head = fh.read(16)
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head.startswith(b"BM"):
+        return "bmp"
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        return "wav"
+    if head.startswith(b".snd"):
+        return "au"
+    if head.startswith(b"fLaC"):
+        return "flac"
+    if head.startswith(b"OggS"):
+        return "ogg"
+    if head.startswith(b"ID3") or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "mp3"
+    return os.path.splitext(path)[1].lower().lstrip(".") or "unknown"
+
+
+def png_end(data):
+    """Offset right after the IEND chunk, walking the chunk list."""
+    pos = 8
+    while pos + 8 <= len(data):
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        ctype = data[pos + 4:pos + 8]
+        pos += 12 + length
+        if ctype == b"IEND":
+            return pos
+    return None
+
+
+def trailing_data(ctx, k):
+    with open(ctx.target, "rb") as fh:
+        data = fh.read()
+    end = None
+    if k == "png":
+        end = png_end(data)
+    elif k == "jpg":
+        i = data.rfind(b"\xff\xd9")
+        end = i + 2 if i != -1 else None
+    elif k == "gif":
+        i = data.rfind(b"\x00\x3b")
+        end = i + 2 if i != -1 else None
+    if end is None or end >= len(data):
+        return
+    extra = data[end:]
+    if not extra.strip(b"\x00"):
+        return
+    out = ctx.path("trailing_data.bin")
+    with open(out, "wb") as fh:
+        fh.write(extra)
+    ctx.note(f"{len(extra)} byte(s) after the end of the {k.upper()} -> trailing_data.bin "
+             f"(starts with {extra[:16]!r})")
+    ctx.artifact(out, "data appended after end of image")
+    ctx.hunt_path(out, "trailing_data.bin")
+
+
+def pillow_analysis(ctx, k):
+    try:
+        from PIL import Image
+    except ImportError:
+        warn("Pillow not installed: no bit planes / LSB extraction (pip install pillow)")
+        return
+    if k not in ("png", "bmp", "gif"):
+        return
+    try:
+        img = Image.open(ctx.target)
+        img.load()
+    except Exception as e:  # noqa: BLE001
+        warn(f"Pillow cannot open image: {e}")
+        return
+    ctx.note(f"Image: {img.size[0]}x{img.size[1]} mode={img.mode}")
+    img = img.convert("RGBA")
+
+    # Bit planes (like StegSolve): channel x bit -> black/white image (LUT, fast)
+    planes = ctx.subdir("bitplanes")
+    for cname, chan in zip("RGBA", img.split()):
+        if cname == "A" and chan.getextrema() == (255, 255):
+            continue
+        for bit in range(8):
+            chan.point(lambda v, b=bit: 255 if (v >> b) & 1 else 0).save(
+                os.path.join(planes, f"{cname}_bit{bit}.png"))
+    ctx.artifact(planes, "(bit planes, look at *_bit0.png first)")
+
+    # Raw LSB streams (row order, MSB-first packing) for common channel orders.
+    # Payloads sit at the start, so only the first LSB_MAX_PIXELS pixels are used.
+    px = img.tobytes()[:LSB_MAX_PIXELS * 4]
+    lsb_dir = ctx.subdir("lsb")
+    orders = {"RGB": [0, 1, 2], "BGR": [2, 1, 0], "R": [0], "G": [1], "B": [2], "RGBA": [0, 1, 2, 3]}
+    for name, chans in orders.items():
+        bits = bytearray()
+        for i in range(0, len(px), 4):
+            for c in chans:
+                bits.append(px[i + c] & 1)
+        out = bytearray()
+        for i in range(0, len(bits) - 7, 8):
+            b = bits[i:i + 8]
+            out.append(b[0] << 7 | b[1] << 6 | b[2] << 5 | b[3] << 4 | b[4] << 3 | b[5] << 2 | b[6] << 1 | b[7])
+        p = os.path.join(lsb_dir, f"lsb_{name}.bin")
+        with open(p, "wb") as fh:
+            fh.write(bytes(out))
+        ctx.hunt_path(p, f"lsb/lsb_{name}.bin")
+        head = bytes(out[:32])
+        if len(head) >= 8 and all(32 <= c < 127 for c in head[:8]):
+            ctx.note(f"LSB {name} starts with printable text: {head!r}")
+
+
+def scan(ctx):
+    t = ctx.target
+    k = kind(t)
+    ctx.note(f"Detected type: {k}")
+    ctx.run("file", ["file", "-b", t], "file.txt")
+    ctx.run("exiftool", ["exiftool", "-a", "-u", "-g1", t], "exiftool.txt")
+    n_a, n_u = extract_strings(t, ctx.path("strings_ascii.txt"), ctx.path("strings_utf16.txt"), min_len=5)
+    for name in ("strings_ascii.txt", "strings_utf16.txt"):
+        with open(ctx.path(name), encoding="latin-1") as fh:
+            ctx.hunt(fh.read(), name)
+    ctx.hunt_path(t, "raw file")
+
+    if k == "png":
+        ctx.run("pngcheck", ["pngcheck", "-vtp7f", t], "pngcheck.txt")
+    trailing_data(ctx, k)
+
+    ctx.run("binwalk", ["binwalk", t], "binwalk.txt")
+    if ctx.extract:
+        bw = ctx.subdir("binwalk_extracted")
+        ctx.run("binwalk -e", ["binwalk", "-e", "-C", bw, t], "binwalk_extract.txt", hunt=False)
+        hunt_dir(ctx, bw, "binwalk")
+
+    if k in ZSTEG_EXT:
+        ctx.run("zsteg", ["zsteg", "-a", t], "zsteg.txt", timeout=min(ctx.timeout, 180))
+
+    if k in STEGHIDE_EXT:
+        out = ctx.path("steghide_emptypass.out")
+        rc, _ = ctx.run("steghide (empty pass)",
+                        ["steghide", "extract", "-sf", t, "-p", "", "-xf", out, "-f"],
+                        "steghide.txt")
+        if rc == 0 and os.path.isfile(out):
+            ctx.note("steghide extracted data with an EMPTY password -> steghide_emptypass.out")
+            ctx.artifact(out, "steghide, empty password")
+            ctx.hunt_path(out, "steghide_emptypass.out")
+        else:
+            ctx.run("stegseek seed", ["stegseek", "--seed", "-sf", t], "stegseek_seed.txt")
+            wl = find_wordlist(ctx.wordlist)
+            if wl:
+                out = ctx.path("stegseek.out")
+                rc, _ = ctx.run("stegseek crack", ["stegseek", "--crack", "-sf", t, "-wl", wl, "-xf", out, "-f"],
+                                "stegseek.txt")
+                if rc == 0 and os.path.isfile(out):
+                    ctx.note("stegseek cracked the passphrase -> stegseek.out (see stegseek.txt)")
+                    ctx.artifact(out, "stegseek")
+                    ctx.hunt_path(out, "stegseek.out")
+            else:
+                warn("No wordlist found for stegseek (use -w /path/rockyou.txt)")
+
+    if k in AUDIO_EXT:
+        spec = ctx.path("spectrogram.png")
+        ctx.run("sox spectrogram", ["sox", t, "-n", "spectrogram", "-x", "2000", "-o", spec],
+                "sox.txt", hunt=False)
+        if os.path.isfile(spec):
+            ctx.note("Spectrogram -> spectrogram.png (look for text/QR code)")
+            ctx.artifact(spec, "audio spectrogram")
+
+    pillow_analysis(ctx, k)
+    return ctx.write_summary()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Steganography triage")
+    ap.add_argument("target")
+    add_common_args(ap)
+    args = ap.parse_args(argv)
+    if not os.path.isfile(args.target):
+        ap.error(f"not a file: {args.target}")
+    scan(context_from_args(args, args.target, "stego"))
+
+
+if __name__ == "__main__":
+    main()

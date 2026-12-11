@@ -1,2 +1,2 @@
-pyshark
 volatility3
+pillow
