@@ -24,7 +24,19 @@ Built for CTFs (intermediate to hard forensics) and first-pass DFIR triage.
 | **Network** | capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), DNS (+ DNS exfiltration rebuild), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP stream follow, ICMP payloads, **USB keyboard decoding** | `tshark`, `capinfos` |
 | **Stego** | EXIF, `pngcheck`, **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, audio spectrogram | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, Pillow |
 
-##  Installation
+##  Docker environment (recommended, especially on macOS)
+
+Every tool preinstalled in one image, native on Apple Silicon, driven by the `ftk` command:
+
+```bash
+./ftk install && ftk build && ftk selftest   # once, before the CTF
+ftk analyse challenge.pcapng -p myctf        # during the CTF
+ftk shell                                    # Linux shell with every tool
+```
+
+See [docker/README.md](docker/README.md).
+
+##  Installation (without Docker)
 
 ```bash
 git clone https://github.com/ademboukabes/forensics-toolkit.git

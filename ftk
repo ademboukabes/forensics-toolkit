@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# ftk: run the forensics toolkit environment (Docker) from macOS / Linux.
+#
+#   ftk build                 build the image (once, before the CTF)
+#   ftk shell [dir]           Linux shell with every tool, in the current dir (or dir)
+#   ftk analyse <files...>    auto triage + flag hunt, reports in ./ftk-reports
+#   ftk run <cmd...>          run one command, e.g. ftk run vol -f mem.raw windows.pslist
+#   ftk doctor                check every tool and Docker settings
+#   ftk selftest              generate challenges and check every flag is found
+#   ftk install               put `ftk` in your PATH
+#   ftk update                git pull + rebuild
+set -euo pipefail
+
+IMAGE="${FTK_IMAGE:-ftk:latest}"
+
+# resolve the repo dir even when called through a symlink (macOS has no readlink -f on old versions)
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+REPO="$(cd -P "$(dirname "$src")" && pwd)"
+
+c_green=$'\033[1;32m'; c_red=$'\033[1;31m'; c_yel=$'\033[1;33m'; c_off=$'\033[0m'
+die()  { echo "${c_red}[-]${c_off} $*" >&2; exit 1; }
+info() { echo "${c_green}[*]${c_off} $*" >&2; }
+warn() { echo "${c_yel}[!]${c_off} $*" >&2; }
+
+need_docker() {
+  command -v docker >/dev/null || die "Docker is not installed (https://docs.docker.com/desktop/)"
+  docker info >/dev/null 2>&1 || die "Docker is not running: start Docker Desktop"
+}
+
+need_image() {
+  need_docker
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE not built yet: run 'ftk build' first"
+}
+
+# -it in a terminal; -i otherwise so piped input works (cat x | ftk run base64 -d)
+TTY_FLAGS=(-i)
+if [ -t 0 ] && [ -t 1 ]; then TTY_FLAGS=(-it); fi
+
+# docker run with the current dir as /work, persistent caches and a
+# case-sensitive scratch volume (/scratch) for extractions.
+drun() {
+  local workdir="$1"; shift
+  docker run --rm ${TTY_FLAGS[@]+"${TTY_FLAGS[@]}"} --hostname ftk \
+    -v "$workdir":/work -w /work \
+    -v ftk-cache:/root/.cache \
+    -v ftk-scratch:/scratch \
+    ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
+    "$IMAGE" "$@"
+}
+
+# Map host paths given on the command line to container paths: files under
+# the current dir become relative paths, others get their parent mounted.
+EXTRA_MOUNTS=()
+MAPPED=()
+map_args() {
+  local i=0 arg abs parent
+  for arg in "$@"; do
+    if [ -e "$arg" ]; then
+      abs="$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")"
+      if [[ "$abs" == "$PWD"/* ]]; then
+        MAPPED+=("/work/${abs#"$PWD"/}")
+      elif [ "$abs" = "$PWD" ]; then
+        MAPPED+=("/work")
+      else
+        i=$((i + 1))
+        parent="$(dirname "$abs")"
+        EXTRA_MOUNTS+=(-v "$parent":/mnt/host$i:ro)
+        MAPPED+=("/mnt/host$i/$(basename "$abs")")
+      fi
+    else
+      MAPPED+=("$arg")
+    fi
+  done
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  build)
+    need_docker
+    info "building $IMAGE (first build: 10-20 min, mostly compiling John the Ripper)"
+    docker build "$@" -t "$IMAGE" -f "$REPO/docker/Dockerfile" "$REPO"
+    info "done. Try: ftk doctor && ftk selftest"
+    ;;
+
+  shell|sh)
+    need_image
+    dir="${1:-$PWD}"
+    [ -d "$dir" ] || die "not a directory: $dir"
+    drun "$(cd "$dir" && pwd)" bash
+    ;;
+
+  analyse|analyze|scan)
+    need_image
+    [ $# -ge 1 ] || die "usage: ftk analyse <files or dirs...> [forensic options]"
+    map_args "$@"
+    out=(-o /work/ftk-reports)
+    for a in "$@"; do [[ "$a" == "-o" || "$a" == "--out" ]] && out=(); done
+    drun "$PWD" python3 /opt/ftk/forensic.py ${out[@]+"${out[@]}"} "${MAPPED[@]}"
+    ;;
+
+  run|exec)
+    need_image
+    [ $# -ge 1 ] || die "usage: ftk run <command...>"
+    map_args "$@"
+    drun "$PWD" "${MAPPED[@]}"
+    ;;
+
+  doctor)
+    need_image
+    mem=$(docker info --format '{{.MemTotal}}' 2>/dev/null || echo 0)
+    mem_gb=$((mem / 1024 / 1024 / 1024))
+    if [ "$mem_gb" -lt 6 ]; then
+      warn "Docker has ${mem_gb} GB of RAM: raise it to 8 GB+ (Docker Desktop > Settings > Resources) for big memory dumps"
+    else
+      info "Docker RAM: ${mem_gb} GB"
+    fi
+    info "arch: $(docker image inspect "$IMAGE" --format '{{.Architecture}}') image on $(uname -m) host"
+    docker run --rm "$IMAGE" bash -c '
+      ok=0; ko=0
+      while IFS="|" read -r name cat check; do
+        case "$name" in ""|\#*) continue;; esac
+        if bash -c "$check" >/dev/null 2>&1; then printf "  \033[32mok\033[0m  %-12s %s\n" "$name" "$cat"; ok=$((ok+1))
+        else printf "  \033[31mKO\033[0m  %-12s %s   ($check)\n" "$name" "$cat"; ko=$((ko+1)); fi
+      done < /opt/ftk/tools.txt
+      echo; echo "$ok tools ok, $ko missing"; [ "$ko" -eq 0 ]'
+    ;;
+
+  selftest)
+    need_image
+    docker run --rm "$IMAGE" ftk-selftest
+    ;;
+
+  install)
+    target=""
+    for d in /usr/local/bin "$HOME/.local/bin" "$HOME/bin"; do
+      if [ -d "$d" ] && [ -w "$d" ]; then target="$d"; break; fi
+    done
+    if [ -z "$target" ]; then mkdir -p "$HOME/.local/bin"; target="$HOME/.local/bin"; fi
+    ln -sf "$REPO/ftk" "$target/ftk"
+    info "installed: $target/ftk -> $REPO/ftk"
+    case ":$PATH:" in *":$target:"*) ;; *) warn "$target is not in your PATH: add  export PATH=\"$target:\$PATH\"  to ~/.zshrc";; esac
+    ;;
+
+  update)
+    need_docker
+    git -C "$REPO" pull --ff-only
+    "$REPO/ftk" build
+    ;;
+
+  help|-h|--help)
+    sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    ;;
+
+  *)
+    die "unknown command '$cmd' (ftk help)"
+    ;;
+esac

@@ -1,0 +1,43 @@
+# command|category|check (run with `ftk doctor`)
+forensic|toolkit|forensic --help
+file|triage|file --version
+exiftool|triage|exiftool -ver
+binwalk|triage|binwalk --help
+foremost|triage|foremost -V
+7z|triage|7z i
+unar|triage|unar -v
+qpdf|triage|qpdf --version
+pdftotext|triage|pdftotext -v
+mmls|disk|mmls -V
+fls|disk|fls -V
+tsk_recover|disk|tsk_recover -V
+ewfmount|disk|ewfmount -V
+photorec|disk|photorec /version
+dissect|disk|target-query --help
+vol|memory|vol -h
+pypykatz|memory|pypykatz --help
+tshark|network|tshark -v
+capinfos|network|capinfos -v
+tcpflow|network|command -v tcpflow
+ngrep|network|ngrep -V
+scapy|network|python3 -c "import scapy"
+pngcheck|stego|pngcheck -h
+zsteg|stego|zsteg --help
+steghide|stego|steghide --version
+stegseek|stego|stegseek --version
+sox|stego|sox --version
+ffmpeg|stego|ffmpeg -version
+convert|stego|convert -version
+hayabusa|windows|hayabusa help
+evtx_dump|windows|evtx_dump --help
+rip|windows|rip -h
+regipy|windows|regipy-parse-header --help
+olevba|documents|olevba -h
+pdf-parser|documents|pdf-parser --version
+pdfid|documents|pdfid --version
+oledump|documents|oledump --version
+yara|malware|yara -v
+john|passwords|john --list=build-info
+zip2john|passwords|test -x /opt/john/run/zip2john
+bkcrack|passwords|bkcrack --help
+rockyou|passwords|test -s /usr/share/wordlists/rockyou.txt
