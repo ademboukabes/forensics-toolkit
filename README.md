@@ -1,73 +1,98 @@
-#  Forensics Automation Toolkit
+# Forensics Automation Toolkit
 
 ![Python](https://img.shields.io/badge/Python-3.8%2B-blue)
+![Docker](https://img.shields.io/badge/Docker-arm64%20%7C%20amd64-2496ED)
 ![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen)
 
-A Python toolkit that automates the first hour of a forensics challenge: point it at a file, it detects what it is, runs the right tools in the right order, extracts everything it can and **hunts for the flag in every output**, decoded or not.
+Automates the first hour of a forensics challenge. Point it at a file: it detects what it is, runs the right tools in the right order, extracts everything it can and **hunts for the flag in every output**, decoded or not.
+
+Ships with a **ready-to-use Docker environment** (42 tools, native on Apple Silicon) and the `ftk` command to drive it from macOS or Linux.
 
 Built for CTFs (intermediate to hard forensics) and first-pass DFIR triage.
 
-##  Highlights
+## Contents
 
-- **One command**: `python forensic.py <file>` detects PCAP, memory dump, disk image, image/audio, or generic file.
-- **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, `base64`, `base64url`, `hex`, `base32`, nested encodings (`base64>hex`...), ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM.
-- **Safe execution**: no shell, arguments passed as lists (file names with spaces or `;` are harmless), per-tool timeout, stderr kept, missing tools skipped and reported.
-- **Reports**: one folder per target (`reports/<module>_<file>_<timestamp>/`) with every raw output, extracted files, `summary.md` and `summary.json`.
+- [Quick start](#quick-start)
+- [Highlights](#highlights)
+- [Modules](#modules)
+- [The `ftk` command](#the-ftk-command)
+- [Toolkit usage and options](#toolkit-usage-and-options)
+- [Output](#output)
+- [Installation without Docker](#installation-without-docker)
+- [Testing](#testing)
+- [Tips and known limits](#tips-and-known-limits)
+- [Project structure](#project-structure)
+- [Roadmap](#roadmap)
 
-##  Modules
+## Quick start
 
-| Module | What it does | Tools |
-| :--- | :--- | :--- |
-| **Disk / generic** | type, MD5/SHA1/SHA256, EXIF, full ASCII + UTF-16 strings, binwalk + extraction, foremost carving. On disk images: partitions, file systems, full and deleted file listings, interesting paths (histories, hives, EVTX, Desktop, `.kdbx`...), `tsk_recover` | `file`, `exiftool`, `binwalk`, `foremost`, Sleuth Kit |
-| **Memory** | OS detection (Windows/Linux/macOS), ~20 Volatility 3 plugins **in parallel**, suspicious processes, `powershell -enc` decoding, auto `dumpfiles` of user files seen by `filescan`, raw dump flag hunt | Volatility 3 |
-| **Network** | capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), DNS (+ DNS exfiltration rebuild), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP stream follow, ICMP payloads, **USB keyboard decoding** | `tshark`, `capinfos` |
-| **Stego** | EXIF, `pngcheck`, **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, audio spectrogram | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, Pillow |
-
-##  Docker environment (recommended, especially on macOS)
-
-Every tool preinstalled in one image, native on Apple Silicon, driven by the `ftk` command:
-
-```bash
-./ftk install && ftk build && ftk selftest   # once, before the CTF
-ftk analyse challenge.pcapng -p myctf        # during the CTF
-ftk shell                                    # Linux shell with every tool
-```
-
-See [docker/README.md](docker/README.md).
-
-##  Installation (without Docker)
+**Once, before the CTF** (Docker Desktop running, 8 GB of RAM or more in Settings > Resources):
 
 ```bash
 git clone https://github.com/ademboukabes/forensics-toolkit.git
 cd forensics-toolkit
-pip install -r requirements.txt
+./ftk install     # puts `ftk` in your PATH
+ftk build         # 15-30 min the first time (downloads + compiles John the Ripper)
+ftk doctor        # every tool should be "ok"
+ftk selftest      # generated challenges: every flag must be found
 ```
 
-External tools (install what you need, missing ones are skipped):
+**During the CTF:**
 
 ```bash
-# Debian / Kali / Ubuntu
-sudo apt install file libimage-exiftool-perl binwalk foremost sleuthkit tshark \
-                 pngcheck steghide sox
-sudo gem install zsteg
-# stegseek: https://github.com/RickdeJager/stegseek/releases
-# macOS
-brew install exiftool binwalk sleuthkit wireshark pngcheck sox
+cd ~/ctf/chall3
+ftk analyse capture.pcapng -p myctf   # auto triage + flag hunt, report in ./ftk-reports/
+ftk shell                             # Linux shell with every tool, in this folder
+ftk run vol -f mem.raw windows.pslist # a single command
 ```
 
-##  Usage
+Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracted files.
+
+## Highlights
+
+- **One command**: detects PCAP/PCAPNG, memory dump, disk image, image/audio or generic file and runs the matching module. Several files or whole folders at once.
+- **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, `base64`, `base64url`, `hex`, `base32` and nested encodings (`base64>hex`...), in ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file.
+- **Safe execution**: no shell (file names with spaces or `;` are harmless), per-tool timeout, stderr kept, missing tools skipped and reported.
+- **Reports**: one folder per target with every raw output, extracted files, `summary.md` and `summary.json`.
+- **Tested on real tools**: Debian container with tshark, Volatility 3, Sleuth Kit, binwalk, zsteg, steghide, stegseek, on generated challenges and on the public `cridex.vmem` sample.
+
+## Modules
+
+| Module | What it does | Tools |
+| :--- | :--- | :--- |
+| **Disk / generic** | type, MD5/SHA1/SHA256, EXIF, full ASCII + UTF-16 strings, binwalk + extraction, foremost carving. On disk images: partitions, file systems, full and **deleted** file listings, interesting paths (shell histories, hives, EVTX, Desktop, `.kdbx`...), file recovery | `file`, `exiftool`, `binwalk`, `foremost`, Sleuth Kit |
+| **Memory** | OS detection (Windows/Linux/macOS), ~20 Volatility 3 plugins **in parallel** (names matched to the installed version), suspicious processes, malfind summary, `powershell -enc` decoding, automatic `dumpfiles` of user files and executables dropped in AppData/Temp (Vista+ and XP paths), raw dump flag hunt | Volatility 3 |
+| **Network** | capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding** | `tshark`, `capinfos` |
+| **Stego** | EXIF, `pngcheck`, **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, audio spectrogram | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, Pillow |
+
+## The `ftk` command
+
+| Command | What it does |
+| :--- | :--- |
+| `ftk build` | build the image (`ftk build --no-cache` for a full rebuild) |
+| `ftk shell [dir]` | interactive Linux shell, current folder (or `dir`) mounted on `/work` |
+| `ftk analyse <files...> [options]` | run the toolkit, same options as below, reports in `./ftk-reports` |
+| `ftk run <cmd...>` | run one command in the container; piped input works (`cat x \| ftk run base64 -d`) |
+| `ftk doctor` | check all 42 tools and the Docker RAM |
+| `ftk selftest` | unit tests + generated challenges, checks every flag is found |
+| `ftk install` | symlink `ftk` into your PATH |
+| `ftk update` | `git pull` + rebuild |
+
+The image contains, besides the toolkit: Sleuth Kit, Dissect, ewf-tools, photorec, Volatility 3, pypykatz, tshark, tcpflow, ngrep, scapy, zsteg, steghide, stegseek, sox, ffmpeg, ImageMagick, **Hayabusa** (EVTX + Sigma), RegRipper, regipy, python-evtx, oletools, pdf-parser, pdfid, oledump, **John the Ripper jumbo** (+ every `*2john`), **bkcrack**, yara and rockyou. Full list and details: [docker/README.md](docker/README.md).
+
+## Toolkit usage and options
+
+Inside the container (`ftk shell`) the toolkit is the `forensic` command; without Docker, `python forensic.py`.
 
 ```bash
-python forensic.py challenge.pcapng                 # auto-detect
-python forensic.py memdump.raw -p shellmates -j 6   # custom flag prefix, 6 parallel plugins
-python forensic.py disk.img image.png capture.pcap  # several targets
-python forensic.py ./challenge_files/               # whole directory
-python forensic.py suspicious.bin -m stego          # force a module
-python forensic.py ./files --detect                 # only show detected types
+forensic challenge.pcapng                  # auto-detect
+forensic memdump.raw -p shellmates -j 6    # event flag prefix, 6 parallel plugins
+forensic disk.img image.png capture.pcap   # several targets
+forensic ./challenge_files/                # whole folder
+forensic suspicious.bin -m stego           # force a module
+forensic ./files --detect                  # only show the detected types
 ```
-
-Common options:
 
 | Option | Meaning |
 | :--- | :--- |
@@ -80,62 +105,106 @@ Common options:
 | `--vol` | Volatility command, e.g. `--vol "python3 /opt/volatility3/vol.py"` |
 | `--streams` | max TCP streams to follow (default 200) |
 | `--no-extract` | no carving / extraction (faster on huge images) |
-| `-o, --out` | report directory (default `reports`) |
+| `-o, --out` | report folder (default `reports`, `ftk-reports` with `ftk analyse`) |
 
-Each module still works on its own:
+Each module also runs on its own: `automation-scripts/{disk/disk_scan.py, memory/memory_scan.py, network/pcap_scan.py, steganography/stego_scan.py} <file>`.
 
-```bash
-python automation-scripts/disk/disk_scan.py <file>
-python automation-scripts/memory/memory_scan.py <dump>
-python automation-scripts/network/pcap_scan.py <pcap>
-python automation-scripts/steganography/stego_scan.py <image_or_audio>
-```
-
-##  Output
+## Output
 
 ```
-reports/network_capture.pcapng_20260101-120000/
-├── summary.md            # flags, notes, extracted artifacts, tool status
+ftk-reports/network_capture.pcapng_20261211-120000/
+├── summary.md            # flag candidates, notes, extracted artifacts, tool status
 ├── summary.json          # same, machine readable
 ├── protocol_hierarchy.txt
 ├── http_requests.tsv
 ├── dns_queries.tsv
+├── dns_exfil_<domain>.txt
 ├── credentials.txt
 ├── streams/              # followed TCP streams
 ├── objects/http/         # exported files
 └── usb_keyboard.txt      # if a USB keyboard capture was found
 ```
 
-##  Project Structure
+## Installation without Docker
+
+```bash
+git clone https://github.com/ademboukabes/forensics-toolkit.git
+cd forensics-toolkit
+pip install -r requirements.txt
+```
+
+External tools (install what you need, missing ones are skipped and reported):
+
+```bash
+# Debian / Kali / Ubuntu
+sudo apt install file libimage-exiftool-perl binwalk foremost sleuthkit tshark \
+                 pngcheck steghide sox
+sudo gem install zsteg
+# stegseek: https://github.com/RickdeJager/stegseek
+# macOS (steghide / stegseek are not available: use the Docker image)
+brew install exiftool binwalk sleuthkit wireshark pngcheck sox
+```
+
+## Testing
+
+```bash
+ftk selftest                                 # full end-to-end test in the container
+python -m unittest discover -s tests -v      # unit tests only, no external tool needed
+```
+
+`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **42/42 tools ok, 22 unit tests, 13/13 flags in about 65 s**.
+
+| Challenge | Hidden with |
+| :--- | :--- |
+| `appended_zip.png` | zip appended after the PNG IEND chunk |
+| `exif.jpg` | hex-encoded EXIF comment |
+| `lsb.bmp` | RGB LSB (zsteg) |
+| `steghide_empty.jpg` / `steghide_pass.jpg` | steghide, empty password / password cracked by stegseek |
+| `audio.wav` | steghide in a WAV |
+| `net.pcap` | HTTP file download, rot13 TCP stream, DNS exfiltration, ICMP tunnel |
+| `usb.pcap` | USB keyboard capture |
+| `disk.img` | deleted file on FAT, base64 in an ext4 `.bash_history` |
+
+## Tips and known limits
+
+- **macOS case-sensitivity**: macOS folders are case-insensitive, so `Flag.txt` and `flag.txt` overwrite each other when an archive or a Linux image is extracted into them. Extract in `/scratch` (a case-sensitive Docker volume) from `ftk shell`.
+- **hashcat** stays on the host: Docker has no GPU access on macOS, while `brew install hashcat` uses the Apple GPU. Extract hashes in the container (`zip2john`, `office2john`...), crack them on the host.
+- **Big memory dumps**: give Docker 8 GB+ of RAM; if Volatility runs out of memory, lower parallelism with `-j 2`.
+- **Volatility 3** has no `netscan` for Windows XP/2003, and Linux/macOS dumps need matching symbol files.
+- **Automation is a first pass**: on hard challenges the flag is rarely found automatically, but every output is already extracted, decoded and sorted for manual analysis.
+- **Untested**: building the image on amd64 (Intel) hosts; Linux and macOS memory dumps.
+
+## Project structure
 
 ```
 forensics-toolkit/
-├── forensic.py              # unified CLI + type detection
+├── ftk                      # Docker environment command (macOS / Linux)
+├── forensic.py              # toolkit CLI + type detection
 ├── automation-scripts/
 │   ├── common/utils.py      # safe runner, flag hunter, strings, reports
 │   ├── disk/                # disk images & generic files
 │   ├── memory/              # Volatility 3 automation
 │   ├── network/             # tshark automation
 │   └── steganography/       # image / audio stego
+├── docker/
+│   ├── Dockerfile           # the CTF environment image
+│   ├── tools.txt            # tools checked by `ftk doctor`
+│   └── selftest/            # challenge generators + end-to-end test
 ├── tests/                   # unit tests (no external tool needed)
 └── requirements.txt
 ```
 
-##  Tests
+## Roadmap
 
-```bash
-python -m unittest discover -s tests -v
-```
+- [x] Unified CLI with type detection
+- [x] JSON and Markdown reports
+- [x] Docker environment, `ftk` command, doctor and selftest
+- [ ] Windows artefacts module: EVTX through Hayabusa, registry through RegRipper/regipy, prefetch, MFT timeline (tools already in the image)
+- [ ] Documents module: `olevba`, `pdf-parser` (tools already in the image)
+- [ ] Archives module: `*2john` hash extraction, `bkcrack` known-plaintext helper
+- [ ] TLS decryption when an `SSLKEYLOGFILE` is provided
+- [ ] Suspicion scoring
 
-##  Roadmap
-
-- [x] **Unified CLI**: single `forensic.py` entry point
-- [x] **JSON Reports**: `summary.json` per target
-- [ ] Windows artefacts: EVTX (Hayabusa/Chainsaw), registry (RegRipper), prefetch
-- [ ] Document analysis: `olevba`, `pdf-parser`
-- [ ] Archive handling: `zip2john`/`bkcrack` helpers
-- [ ] **Suspect Scoring**: automated "suspiciousness" rating
-
-##  Contributing
+## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
