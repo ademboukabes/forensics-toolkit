@@ -1,2 +1,3 @@
-pyshark
 volatility3
+pycryptodome
+pillow
