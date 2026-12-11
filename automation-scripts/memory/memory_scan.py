@@ -52,10 +52,16 @@ SUSPICIOUS_PROCS = re.compile(
     r"chrome|firefox|msedge|thunderbird|outlook|winword|excel|DumpIt|FTK\w*)(\.exe)?\b",
     re.IGNORECASE)
 
+USER_ROOT = r"\\(?:Users|Documents and Settings)\\[^\\]+\\"
 INTERESTING_FILE = re.compile(
-    r"\\Users\\[^\\]+\\(Desktop|Documents|Downloads|Pictures|Music|Videos|AppData\\Roaming\\Microsoft\\Windows\\Recent)"
-    r"\\.+\.(txt|png|jpe?g|gif|bmp|zip|7z|rar|pdf|docx?|xlsx?|pptx?|kdbx|ps1|bat|vbs|py|lnk|wav|mp3|pcapng?)$"
-    r"|ConsoleHost_history\.txt$|\\flag",
+    # user documents (Vista+ and XP layouts)
+    USER_ROOT + r"(?:Desktop|Documents|My Documents|Downloads|Pictures|My Pictures|Music|Videos)\\.+"
+    r"\.(?:txt|png|jpe?g|gif|bmp|zip|7z|rar|pdf|docx?|xlsx?|pptx?|kdbx|ps1|bat|vbs|py|wav|mp3|pcapng?|md|csv|key|pem)$"
+    # executables / scripts dropped in AppData or Temp (malware staging)
+    r"|" + USER_ROOT + r"(?:AppData\\(?:Roaming|Local)|Application Data|Local Settings\\(?:Application Data|Temp))"
+    r"\\.+\.(?:exe|dll|scr|ps1|bat|vbs|js|hta)$"
+    r"|\\Windows\\Temp\\.+\.(?:exe|dll|ps1|bat|vbs)$"
+    r"|ConsoleHost_history\.txt$|\\[^\\]*flag[^\\]*$",
     re.IGNORECASE)
 
 PS_ENC = re.compile(r"-e(?:c|nc|ncodedcommand)?\s+([A-Za-z0-9+/=]{20,})", re.IGNORECASE)
@@ -73,8 +79,13 @@ def vol_command(explicit=None):
 
 
 def available_plugins(ctx, vol):
+    """Plugins Volatility actually loaded (failed ones are only listed as
+    module paths in a warning, e.g. hashdump without pycryptodome)."""
     _, out = ctx.run("vol -h", vol + ["-h"], None, hunt=False, timeout=120)
-    return set(re.findall(r"\b((?:windows|linux|mac|banners|timeliner)\.[\w.]+)", out))
+    if "could not be loaded" in out:
+        warn("Some Volatility plugins could not be loaded (optional deps such as "
+             "pycryptodome for hashdump, yara-python for yarascan): see `vol -vv -h`")
+    return set(re.findall(r"(?<![\w.])((?:windows|linux|mac|banners|timeliner)\.[\w.]+\.[A-Z]\w*)", out))
 
 
 def pick(cands, avail):
@@ -100,17 +111,35 @@ def detect_os(ctx, vol):
     return None
 
 
-def note_suspicious(ctx, os_name):
-    name = "windows.pstree.txt" if os_name == "windows" else f"{os_name}.pstree.txt"
+def read_table(ctx, name):
+    """Parse a Volatility text table into a list of dicts."""
     p = os.path.join(ctx.outdir, name)
     if not os.path.isfile(p):
-        p = os.path.join(ctx.outdir, f"{os_name}.pslist.txt")
-    if not os.path.isfile(p):
-        return
+        return []
     with open(p, encoding="utf-8", errors="replace") as fh:
-        hits = sorted({m.group(1).lower() for m in SUSPICIOUS_PROCS.finditer(fh.read())})
+        lines = fh.read().split("\n--- stderr ---")[0].splitlines()
+    header, rows = None, []
+    for line in lines:
+        cols = line.split("\t")
+        if header is None:
+            if len(cols) > 2 and cols[0] in ("PID", "Offset", "Offset(V)", "Offset(P)"):
+                header = cols
+            continue
+        if len(cols) >= 2 and cols[0].strip().lstrip("*").strip().isdigit():
+            rows.append(dict(zip(header, (c.strip() for c in cols))))
+    return rows
+
+
+def note_suspicious(ctx, os_name):
+    rows = read_table(ctx, f"{os_name}.pslist.txt") or read_table(ctx, f"{os_name}.psscan.txt")
+    names = {r.get("ImageFileName") or r.get("COMM") or r.get("Name") or "" for r in rows}
+    hits = sorted(n for n in names if n and SUSPICIOUS_PROCS.fullmatch(n))
     if hits:
         ctx.note("Processes worth a look: " + ", ".join(hits))
+    inj = sorted({f"{r.get('Process', '?')} ({r.get('PID', '?').lstrip('* ')})"
+                  for r in read_table(ctx, f"{os_name}.malfind.txt")})
+    if inj:
+        ctx.note("malfind (possible injected code): " + ", ".join(inj))
 
 
 def decode_powershell(ctx):
@@ -152,10 +181,16 @@ def dump_interesting_files(ctx, vol, max_files=40):
     if not ctx.extract:
         return
     dump_dir = ctx.subdir("dumpfiles")
+    # filescan offsets are physical in recent Volatility 3 releases and virtual
+    # in older ones: try --physaddr first, fall back to --virtaddr.
     for addr, _name in targets[:max_files]:
-        ctx.run(f"dumpfiles {addr}", vol + ["-q", "-f", ctx.target, "-o", dump_dir,
-                                             "windows.dumpfiles", "--virtaddr", addr],
-                None, hunt=False, timeout=120)
+        for mode in ("--physaddr", "--virtaddr"):
+            before = len(os.listdir(dump_dir))
+            ctx.run(f"dumpfiles {addr}", vol + ["-q", "-f", ctx.target, "-o", dump_dir,
+                                                 "windows.dumpfiles", mode, addr],
+                    f"dumpfiles_logs/{addr}{mode.replace('--', '_')}.txt", hunt=False, timeout=120)
+            if len(os.listdir(dump_dir)) > before:
+                break
     if len(targets) > max_files:
         warn(f"Only the first {max_files} interesting files were dumped")
     hunt_dir(ctx, dump_dir, "dumpfiles")

@@ -400,6 +400,26 @@ def context_from_args(args, target, module):
                    wordlist=args.wordlist, jobs=args.jobs, quiet=args.quiet)
 
 
+_BINWALK_RUN_AS = None
+
+
+def binwalk_extract_cmd(directory, target):
+    """binwalk extraction command; binwalk v2 refuses to extract as root
+    unless --run-as=root is given (v3 has no such option)."""
+    global _BINWALK_RUN_AS
+    cmd = ["binwalk", "-e", "-C", directory]
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and which("binwalk"):
+        if _BINWALK_RUN_AS is None:
+            try:
+                h = subprocess.run(["binwalk", "--help"], capture_output=True, timeout=30)
+                _BINWALK_RUN_AS = b"--run-as" in h.stdout + h.stderr
+            except (OSError, subprocess.TimeoutExpired):
+                _BINWALK_RUN_AS = False
+        if _BINWALK_RUN_AS:
+            cmd.append("--run-as=root")
+    return cmd + [target]
+
+
 def find_wordlist(explicit=None):
     candidates = [explicit] if explicit else []
     candidates += [
@@ -420,6 +440,7 @@ def find_wordlist(explicit=None):
 
 _ASCII_STR = re.compile(rb"[\x20-\x7e\t]{%d,}")
 _UTF16_STR = re.compile(rb"(?:[\x20-\x7e\t]\x00){%d,}")
+_STR_BYTES = frozenset(list(range(0x20, 0x7f)) + [0x09, 0x00])
 
 
 def extract_strings(path, out_ascii, out_utf16, min_len=6, max_bytes=None,
@@ -439,8 +460,12 @@ def extract_strings(path, out_ascii, out_utf16, min_len=6, max_bytes=None,
             read += len(chunk)
             data = tail + chunk
             # carry a possibly unfinished trailing string over to the next chunk
-            m = re.search(rb"[\x20-\x7e\t\x00]{1,4096}\Z", data)
-            cut = m.start() if m else len(data)
+            # (manual backward scan: a regex anchored at the end is quadratic
+            # on long runs of NUL bytes, e.g. empty disk space)
+            cut = len(data)
+            limit = max(0, len(data) - 4096)
+            while cut > limit and data[cut - 1] in _STR_BYTES:
+                cut -= 1
             body, tail = data[:cut], data[cut:]
             for m in a_re.finditer(body):
                 fa.write(m.group(0).decode("latin-1") + "\n")

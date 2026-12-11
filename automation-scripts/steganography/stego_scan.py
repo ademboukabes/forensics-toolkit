@@ -16,7 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from common.utils import (add_common_args, context_from_args, extract_strings,  # noqa: E402
+from common.utils import (add_common_args, binwalk_extract_cmd, context_from_args, extract_strings,  # noqa: E402
                           find_wordlist, hunt_dir, warn)
 
 STEGHIDE_EXT = {"jpg", "jpeg", "bmp", "wav", "au"}
@@ -156,7 +156,7 @@ def scan(ctx):
     ctx.run("binwalk", ["binwalk", t], "binwalk.txt")
     if ctx.extract:
         bw = ctx.subdir("binwalk_extracted")
-        ctx.run("binwalk -e", ["binwalk", "-e", "-C", bw, t], "binwalk_extract.txt", hunt=False)
+        ctx.run("binwalk -e", binwalk_extract_cmd(bw, t), "binwalk_extract.txt", hunt=False)
         hunt_dir(ctx, bw, "binwalk")
 
     if k in ZSTEG_EXT:

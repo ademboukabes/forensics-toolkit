@@ -6,6 +6,7 @@ Run: python -m unittest discover -s tests -v
 import base64
 import codecs
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -17,6 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "automation-scripts"))
 sys.path.insert(0, ROOT)
 
 from common import utils  # noqa: E402
+from memory import memory_scan  # noqa: E402
 from network import pcap_scan  # noqa: E402
 from steganography import stego_scan  # noqa: E402
 
@@ -100,7 +102,31 @@ class Strings(unittest.TestCase):
                 self.assertIn("wide_string", fu.read())
 
 
+    def test_long_nul_run_is_fast(self):
+        # regression: a regex anchored at the chunk end was quadratic on NUL runs
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "zeros")
+            with open(src, "wb") as fh:
+                fh.write(b"\x00" * (8 * 1024 * 1024) + b"end_marker_string")
+            start = time.time()
+            utils.extract_strings(src, os.path.join(d, "a"), os.path.join(d, "u"), chunk_size=1 << 20)
+            self.assertLess(time.time() - start, 5)
+            with open(os.path.join(d, "a")) as fa:
+                self.assertIn("end_marker_string", fa.read())
+
+
 class Network(unittest.TestCase):
+    def test_dns_exfil_rebuild(self):
+        secret = b"flag{dns_exfil}".hex()
+        rows = [f"{i}\t10.0.0.5\t{secret[j:j + 8]}.x.evil.com\t1"
+                for i, j in enumerate(range(0, len(secret), 8), 1)]
+        rows.append("99\t10.0.0.5\twww.google.com\t1")
+        with tempfile.TemporaryDirectory() as d:
+            ctx = utils.Context(os.path.join(d, "x.pcap"), "network", out_root=d, quiet=True)
+            pcap_scan.dns_exfil_hint(ctx, "\n".join(rows))
+            self.assertIn("flag{dns_exfil}", {f["flag"] for f in ctx.flags})
+
     def test_hid_keyboard(self):
         def rep(mod, key):
             return bytes([mod, 0, key, 0, 0, 0, 0, 0])
@@ -112,6 +138,39 @@ class Network(unittest.TestCase):
     def test_hid_held_key_not_repeated(self):
         r = bytes([0, 0, 0x04, 0, 0, 0, 0, 0])
         self.assertEqual(pcap_scan.decode_hid_keyboard([r, r, r]), "a")
+
+
+class Memory(unittest.TestCase):
+    def test_interesting_files_xp_and_modern(self):
+        hit = memory_scan.INTERESTING_FILE.search
+        self.assertTrue(hit(r"\Documents and Settings\Robert\Application Data\KB00207877.exe"))
+        self.assertTrue(hit(r"\Users\bob\Desktop\secret.txt"))
+        self.assertTrue(hit(r"\Documents and Settings\Robert\My Documents\notes.txt"))
+        self.assertTrue(hit(r"\Users\bob\AppData\Local\Temp\x.ps1"))
+        self.assertFalse(hit(r"\WINDOWS\system32\kernel32.dll"))
+        self.assertFalse(hit(r"\Documents and Settings\Robert\Start Menu\desktop.ini"))
+
+    def test_only_loaded_plugins_are_available(self):
+        help_text = ("The following plugins could not be loaded:\n"
+                     "volatility3.plugins.windows.hashdump, volatility3.plugins.windows.registry.hashdump\n"
+                     "PLUGIN windows.pslist.PsList windows.registry.hivelist.HiveList windows.info.Info")
+        found = set(re.findall(r"(?<![\w.])((?:windows|linux|mac|banners|timeliner)\.[\w.]+\.[A-Z]\w*)", help_text))
+        self.assertEqual(memory_scan.pick(["windows.registry.hashdump", "windows.hashdump"], found), None)
+        self.assertEqual(memory_scan.pick(["windows.pslist"], found), "windows.pslist")
+
+    def test_read_table_and_suspicious(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = utils.Context(os.path.join(d, "m.raw"), "memory", out_root=d, quiet=True)
+            with open(ctx.path("windows.pslist.txt"), "w") as fh:
+                fh.write("$ vol\n\nVolatility 3\n\nPID\tPPID\tImageFileName\tOffset(V)\n\n"
+                         "4\t0\tSystem\t0x1\n1640\t1484\tmimikatz.exe\t0x2\n")
+            with open(ctx.path("windows.malfind.txt"), "w") as fh:
+                fh.write("PID\tProcess\tStart VPN\n1484\texplorer.exe\t0x1\n00 00 00 ...\n")
+            memory_scan.note_suspicious(ctx, "windows")
+            notes = " ".join(ctx.notes)
+            self.assertIn("mimikatz.exe", notes)
+            self.assertIn("explorer.exe (1484)", notes)
+            self.assertNotIn("System", notes.split("malfind")[0])
 
 
 class Stego(unittest.TestCase):

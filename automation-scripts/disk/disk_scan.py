@@ -14,7 +14,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from common.utils import (add_common_args, context_from_args, extract_strings,  # noqa: E402
+from common.utils import (add_common_args, binwalk_extract_cmd, context_from_args, extract_strings,  # noqa: E402
                           hashes, hunt_dir, warn)
 
 STRINGS_MAX = 4 * 1024 ** 3          # do not dump strings of images bigger than this
@@ -51,7 +51,7 @@ def generic_triage(ctx):
     ctx.run("binwalk", ["binwalk", t], "binwalk.txt")
     if ctx.extract:
         bw_dir = ctx.subdir("binwalk_extracted")
-        ctx.run("binwalk -e", ["binwalk", "-e", "-C", bw_dir, t], "binwalk_extract.txt", hunt=False)
+        ctx.run("binwalk -e", binwalk_extract_cmd(bw_dir, t), "binwalk_extract.txt", hunt=False)
         hunt_dir(ctx, bw_dir, "binwalk")
         fm_dir = os.path.join(ctx.outdir, "foremost")
         ctx.run("foremost", ["foremost", "-Q", "-i", t, "-o", fm_dir], "foremost.txt", hunt=False)

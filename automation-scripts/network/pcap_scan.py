@@ -10,6 +10,8 @@
 """
 
 import argparse
+import base64
+import binascii
 import os
 import re
 import sys
@@ -17,7 +19,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.utils import (add_common_args, context_from_args, hunt_dir,  # noqa: E402
-                          warn, which)
+                          safe_name, warn, which)
 
 EXPORT_PROTOCOLS = ["http", "smb", "ftp-data", "tftp", "imf", "dicom"]
 FOLLOW_BATCH = 20
@@ -78,30 +80,34 @@ def application_layer(ctx):
 
 
 def dns_exfil_hint(ctx, dns_tsv):
-    """Rebuild suspicious subdomain labels (classic DNS exfiltration)."""
-    names = []
+    """Rebuild data hidden in subdomain labels (classic DNS exfiltration).
+
+    Queries are grouped by parent domain (everything after the first label);
+    a parent with many distinct, long-ish first labels is reported and the
+    labels are concatenated in capture order (the flag hunter then tries
+    hex / base32 / base64 on the result).
+    """
+    by_parent = {}
     for line in dns_tsv.splitlines():
         parts = line.split("\t")
-        if len(parts) >= 3 and parts[2]:
-            names.append(parts[2])
-    if not names:
-        return
-    by_domain = {}
-    for n in names:
-        labels = n.split(".")
-        if len(labels) < 3:
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[2]:
             continue
-        dom = ".".join(labels[-2:])
-        by_domain.setdefault(dom, []).append(labels[0])
-    for dom, subs in by_domain.items():
-        long_subs = [s for s in subs if len(s) >= 16]
-        if len(long_subs) >= 5:
-            joined = "".join(dict.fromkeys(long_subs))  # keep order, drop retransmissions
-            path = ctx.path(f"dns_exfil_{dom}.txt")
-            with open(path, "w") as fh:
-                fh.write(joined + "\n")
-            ctx.note(f"Possible DNS exfiltration to {dom}: {len(long_subs)} long labels -> {os.path.basename(path)}")
-            ctx.hunt(joined, os.path.basename(path))
+        for name in parts[2].split(","):
+            labels = name.rstrip(".").split(".")
+            if len(labels) < 3:
+                continue
+            by_parent.setdefault(".".join(labels[1:]), []).append(labels[0])
+    for parent, subs in by_parent.items():
+        uniq = list(dict.fromkeys(subs))  # keep order, drop retransmissions
+        avg = sum(map(len, uniq)) / len(uniq)
+        if len(uniq) < 4 or avg < 6:
+            continue
+        joined = "".join(uniq)
+        fname = f"dns_exfil_{safe_name(parent)}.txt"
+        with open(ctx.path(fname), "w") as fh:
+            fh.write("\n".join(uniq) + "\n\n" + joined + "\n")
+        ctx.note(f"Possible DNS exfiltration via *.{parent}: {len(uniq)} distinct labels -> {fname}")
+        ctx.hunt(joined, fname)
 
 
 def credentials(ctx):
@@ -114,6 +120,18 @@ def credentials(ctx):
            ["frame.number", "ip.src", "ip.dst", "ftp.request.command", "ftp.request.arg",
             "pop.request.parameter", "imap.request", "smtp.auth.username", "smtp.auth.password",
             "http.authorization", "telnet.data"], "cleartext_auth.tsv")
+    _, http_auth = fields(ctx, "http auth", "http.authorization",
+                          ["ip.src", "http.host", "http.authorization"], "http_auth.tsv")
+    decoded = set()
+    for line in http_auth.splitlines():
+        m = re.search(r"Basic\s+([A-Za-z0-9+/=]+)", line)
+        if m:
+            try:
+                decoded.add(base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("latin-1"))
+            except (binascii.Error, ValueError):
+                pass
+    for cred in sorted(decoded):
+        ctx.note(f"HTTP Basic credentials: {cred}")
     fields(ctx, "ntlm", "ntlmssp.messagetype == 0x00000003",
            ["ntlmssp.auth.domain", "ntlmssp.auth.username", "ntlmssp.auth.hostname"], "ntlm_auth.tsv")
     fields(ctx, "kerberos", "kerberos.CNameString",
