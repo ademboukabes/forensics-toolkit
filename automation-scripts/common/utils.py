@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime
 
-DEFAULT_PREFIXES = ["flag", "ctf", "htb", "thm", "picoctf", "ductf", "csawctf"]
+DEFAULT_PREFIXES = ["flag", "ctf", "shellmates", "htb", "thm", "picoctf", "ductf", "csawctf"]
 
 # ---------------------------------------------------------------------------
 # Terminal output
@@ -68,6 +68,77 @@ def build_flag_regex(prefixes=None, custom_regex=None):
     return re.compile(pattern), re.compile(pattern.encode())
 
 
+def xor_needles(prefixes):
+    """Byte strings to look for under XOR: `prefix{` in lower, upper and title case.
+
+    Empty when a custom regex is used (no known plaintext to rely on).
+    """
+    needles = set()
+    for p in prefixes or []:
+        for v in (p.lower(), p.upper(), p.capitalize()):
+            if len(v) >= 2:
+                needles.add((v + "{").encode())
+    return sorted(needles)
+
+
+def _xor_diff(data):
+    """d[i] = data[i] ^ data[i+1]: invariant under a single-byte XOR key."""
+    if len(data) < 2:
+        return b""
+    n = len(data) - 1
+    x = int.from_bytes(data[:-1], "big") ^ int.from_bytes(data[1:], "big")
+    return x.to_bytes(n, "big")
+
+
+def xor_known_prefix(data, needles, flag_re_bytes, window=260):
+    """Find flags hidden with a single-byte XOR key, using the flag prefix as
+    known plaintext. Linear in len(data): searches the XOR-invariant
+    difference stream, so the 255 keys are never tried one by one.
+
+    Returns a list of (key, flag_bytes).
+    """
+    found = []
+    if not needles or len(data) < 3:
+        return found
+    diff = _xor_diff(data)
+    for needle in needles:
+        nd = _xor_diff(needle)
+        start = 0
+        while True:
+            i = diff.find(nd, start)
+            if i < 0:
+                break
+            start = i + 1
+            key = data[i] ^ needle[0]
+            if key == 0:
+                continue  # plain text: the normal hunt reports it
+            chunk = data[i:i + window].translate(_XOR_TABLES[key])
+            m = flag_re_bytes.match(chunk)
+            if m:
+                found.append((key, m.group(0)))
+    return found
+
+
+_PRINTABLE = bytes(list(range(32, 127)) + [9, 10, 13])
+_XOR_TABLES = [bytes(b ^ k for b in range(256)) for k in range(256)]
+
+
+def _xor_printable_keys(raw, limit=3):
+    """Single-byte keys that turn `raw` into (mostly) printable text.
+
+    Everything runs in C (translate), about 1 ms for a 4 KB blob.
+    """
+    hits = []
+    n = len(raw)
+    for key in range(1, 256):
+        out = raw.translate(_XOR_TABLES[key])
+        r = 1 - len(out.translate(None, _PRINTABLE)) / n
+        if r > 0.95:
+            hits.append((r, key, out))
+    hits.sort(key=lambda h: -h[0])
+    return [(k, o) for _, k, o in hits[:limit]]
+
+
 _B64_RE = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
 _B64URL_RE = re.compile(r"[A-Za-z0-9_\-]{16,}={0,2}")
 _HEX_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){8,}\b")
@@ -81,20 +152,41 @@ def _printable_ratio(data):
     return ok / len(data)
 
 
-def _decode_candidates(text):
-    """Yield (encoding, decoded_text) for encoded blobs found in text."""
-    seen = set()
+XOR_BLOB_MIN, XOR_BLOB_MAX = 8, 4096
+XOR_BYTES_PER_TEXT = 1024 * 1024   # bytes of binary blobs given a XOR pass, per text
+_ONLY_HEX = re.compile(r"[0-9a-fA-F]+")
 
-    def emit(kind, raw):
-        if raw and raw not in seen and _printable_ratio(raw) > 0.85:
-            seen.add(raw)
+
+def _decode_candidates(text):
+    """Yield (encoding, decoded_text) for encoded blobs found in text.
+
+    A decoded blob that is binary (not text) gets a single-byte XOR pass:
+    keys turning it into text are yielded as e.g. `hex>xor(0x42)`, so the
+    next layer (base64...) is decoded by the recursive hunt.
+    """
+    seen = set()
+    xor_budget = [XOR_BYTES_PER_TEXT]
+
+    def emit(kind, raw, xor_ok=True):
+        if not raw or raw in seen:
+            return None
+        seen.add(raw)
+        if _printable_ratio(raw) > 0.85:
             return (kind, raw.decode("latin-1"))
+        if xor_ok and XOR_BLOB_MIN <= len(raw) <= XOR_BLOB_MAX and xor_budget[0] >= len(raw):
+            xor_budget[0] -= len(raw)
+            for key, out in _xor_printable_keys(raw):
+                xored.append((f"{kind}>xor(0x{key:02x})", out.decode("latin-1")))
         return None
+
+    xored = []
 
     for m in _B64_RE.finditer(text):
         s = m.group(0)
         try:
-            r = emit("base64", base64.b64decode(s + "=" * (-len(s) % 4)))
+            # a hex string also matches the base64 alphabet: its XOR pass is done as hex
+            r = emit("base64", base64.b64decode(s + "=" * (-len(s) % 4)),
+                     xor_ok=not _ONLY_HEX.fullmatch(s))
             if r:
                 yield r
         except (binascii.Error, ValueError):
@@ -124,13 +216,15 @@ def _decode_candidates(text):
                 yield r
         except (binascii.Error, ValueError):
             pass
+    yield from xored
 
 
-def hunt_text(text, flag_re, source, depth=2):
+def hunt_text(text, flag_re, source, depth=2, needles=None):
     """Return a list of findings {flag, source, encoding} found in text.
 
-    Looks for the flag in clear, rot13, reversed, and inside base64 / base64url /
-    hex / base32 blobs (recursively up to `depth` layers).
+    Looks for the flag in clear, rot13, reversed, single-byte XOR (when
+    `needles` gives the known prefixes), and inside base64 / base64url / hex /
+    base32 blobs, XORed or not (recursively up to `depth` layers).
     """
     found = []
 
@@ -143,17 +237,22 @@ def hunt_text(text, flag_re, source, depth=2):
         add(m.group(0), "rot13")
     for m in flag_re.finditer(text[::-1]):
         add(m.group(0), "reversed")
+    if needles:
+        fb = re.compile(flag_re.pattern.encode(), flag_re.flags & re.IGNORECASE)
+        for key, flag in xor_known_prefix(text.encode("latin-1", errors="ignore"), needles, fb):
+            add(flag.decode("latin-1"), f"xor(0x{key:02x})")
 
     if depth > 0:
         for enc, decoded in _decode_candidates(text):
-            for f in hunt_text(decoded, flag_re, source, depth - 1):
+            for f in hunt_text(decoded, flag_re, source, depth - 1, needles):
                 f["encoding"] = enc if f["encoding"] == "plain" else f"{enc}>{f['encoding']}"
                 found.append(f)
     return found
 
 
-def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024):
-    """Stream a (possibly huge) file and search the flag in ASCII and UTF-16LE.
+def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024, needles=None):
+    """Stream a (possibly huge) file and search the flag in ASCII, UTF-16LE
+    and single-byte XOR (when `needles` gives the known prefixes).
 
     Works on multi-GB memory dumps without loading them in RAM.
     """
@@ -176,6 +275,11 @@ def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024):
                     if v not in seen:
                         seen.add(v)
                         found.append({"flag": v, "source": source, "encoding": "ascii"})
+                for key, flag in xor_known_prefix(data, needles, flag_re_bytes):
+                    v = flag.decode("latin-1")
+                    if v not in seen:
+                        seen.add(v)
+                        found.append({"flag": v, "source": source, "encoding": f"xor(0x{key:02x})"})
                 for align in (0, 1):
                     try:
                         u = data[align:].decode("utf-16le", errors="ignore").encode("latin-1", errors="ignore")
@@ -225,7 +329,7 @@ class Context:
 
     def __init__(self, target, module, out_root="reports", timeout=300,
                  prefixes=None, flag_regex=None, extract=True, wordlist=None,
-                 jobs=4, quiet=False):
+                 jobs=4, quiet=False, passwords=None):
         self.target = os.path.abspath(target)
         self.module = module
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -234,10 +338,12 @@ class Context:
         os.makedirs(self.outdir, exist_ok=True)
         self.timeout = timeout
         self.flag_re, self.flag_re_bytes = build_flag_regex(prefixes, flag_regex)
+        self.xor_needles = [] if flag_regex else xor_needles(prefixes or DEFAULT_PREFIXES)
         self.extract = extract
         self.wordlist = wordlist
         self.jobs = max(1, jobs)
         self.quiet = quiet
+        self.passwords = list(passwords or [])
         self.flags = []
         self.notes = []
         self.artifacts = []
@@ -277,12 +383,12 @@ class Context:
             self.artifacts.append({"path": path, "desc": desc})
 
     def hunt(self, text, source):
-        self.add_flags(hunt_text(text, self.flag_re, source))
+        self.add_flags(hunt_text(text, self.flag_re, source, needles=self.xor_needles))
 
     def hunt_path(self, path, source=None, decode_max=5 * 1024 * 1024):
         """Raw ASCII/UTF-16 hunt on any file, plus decoders on small files."""
         source = source or os.path.relpath(path, self.outdir)
-        self.add_flags(hunt_file(path, self.flag_re_bytes, source=source))
+        self.add_flags(hunt_file(path, self.flag_re_bytes, source=source, needles=self.xor_needles))
         try:
             if os.path.getsize(path) <= decode_max:
                 with open(path, "rb") as fh:
@@ -388,6 +494,8 @@ def add_common_args(parser):
     parser.add_argument("-t", "--timeout", type=int, default=300, help="per-tool timeout in seconds (default 300)")
     parser.add_argument("-j", "--jobs", type=int, default=4, help="parallel jobs (default 4)")
     parser.add_argument("-w", "--wordlist", help="wordlist for stegseek / brute force (default: rockyou if found)")
+    parser.add_argument("-P", "--password", action="append", default=[],
+                        help="password to try on archives / stego, repeatable")
     parser.add_argument("--no-extract", action="store_true", help="do not extract/carve files")
     parser.add_argument("-q", "--quiet", action="store_true", help="do not print every command")
     return parser
@@ -397,7 +505,8 @@ def context_from_args(args, target, module):
     return Context(target, module, out_root=args.out, timeout=args.timeout,
                    prefixes=[p for p in (args.prefix or []) if p] or None,
                    flag_regex=args.regex, extract=not args.no_extract,
-                   wordlist=args.wordlist, jobs=args.jobs, quiet=args.quiet)
+                   wordlist=args.wordlist, jobs=args.jobs, quiet=args.quiet,
+                   passwords=getattr(args, "password", None))
 
 
 _BINWALK_RUN_AS = None

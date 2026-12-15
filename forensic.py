@@ -5,6 +5,7 @@
     python forensic.py dump.raw -p shellmates -j 6
     python forensic.py image.png --module stego
     python forensic.py file1 file2 dir/          # batch, directories are walked
+    python forensic.py evidence.zip -P s3cret     # archives are opened, content analysed
 """
 
 import argparse
@@ -14,7 +15,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "automation-scripts"))
 
-from common.utils import add_common_args, bad, context_from_args, info  # noqa: E402
+from archive import archive_scan  # noqa: E402
+from common.utils import add_common_args, bad, context_from_args, info, warn  # noqa: E402
 from disk import disk_scan  # noqa: E402
 from memory import memory_scan  # noqa: E402
 from network import pcap_scan  # noqa: E402
@@ -22,6 +24,7 @@ from steganography import stego_scan  # noqa: E402
 
 MEMORY_EXT = {".raw", ".mem", ".vmem", ".dmp", ".lime", ".mddramimage", ".bin", ".core", ".vmss", ".vmsn"}
 DISK_EXT = {".dd", ".img", ".e01", ".ex01", ".vhd", ".vhdx", ".vmdk", ".iso", ".001", ".aff"}
+MAX_DEPTH = 4  # archive inside archive inside ...
 STEGO_KINDS = {"png", "jpg", "gif", "bmp", "wav", "au", "flac", "ogg", "mp3"}
 
 
@@ -32,8 +35,8 @@ def detect(path):
     with open(path, "rb") as fh:
         head = fh.read(4096)
 
-    if head[:4] in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1",
-                    b"\xa1\xb2\x3c\x4d", b"\x0a\x0d\x0d\x0a"):
+    if head[:4] in pcap_scan.PCAP_MAGICS or head[:4] == pcap_scan.PCAPNG_SHB \
+            or head[8:12] in pcap_scan.PCAPNG_BOM:  # pcapng with a damaged block type
         return "network"
     if stego_scan.kind(path) in STEGO_KINDS:
         return "stego"
@@ -43,6 +46,8 @@ def detect(path):
         return "memory"
     if head[:3] == b"EVF" or head[:8] == b"conectix" or head[:4] == b"KDMV" or head[:8] == b"vhdxfile":
         return "disk"
+    if archive_scan.kind(head):
+        return "archive"
     if len(head) >= 512 and head[510:512] == b"\x55\xaa":
         return "disk"
     if head[3:11] in (b"NTFS    ", b"EXFAT   ") or head[3:8] == b"MSDOS" or head[82:87] == b"FAT32":
@@ -58,10 +63,19 @@ def detect(path):
     return "generic"
 
 
-def run_one(path, args):
-    module = args.module if args.module != "auto" else detect(path)
+def run_one(path, args, depth=0):
+    # a forced module applies to the given files, not to what is extracted from them
+    module = detect(path) if args.module == "auto" or depth else args.module
     info(f"{path} -> module '{module}'")
-    if module == "network":
+    if module == "archive":
+        files = archive_scan.scan(context_from_args(args, path, "archive"))
+        if depth >= MAX_DEPTH:
+            warn(f"archive nesting deeper than {MAX_DEPTH}: content not analysed")
+            return
+        for f in files:
+            print()
+            run_one(f, args, depth + 1)
+    elif module == "network":
         pcap_scan.scan(context_from_args(args, path, "network"), args.streams)
     elif module == "memory":
         memory_scan.scan(context_from_args(args, path, "memory"), args.vol)
@@ -90,7 +104,7 @@ def main():
     ap = argparse.ArgumentParser(description="CTF forensics triage toolkit")
     ap.add_argument("targets", nargs="+", help="files or directories to analyse")
     ap.add_argument("-m", "--module", default="auto",
-                    choices=["auto", "disk", "memory", "network", "stego", "generic"])
+                    choices=["auto", "archive", "disk", "memory", "network", "stego", "generic"])
     ap.add_argument("--vol", help="volatility command, e.g. 'python3 /opt/volatility3/vol.py'")
     ap.add_argument("--streams", type=int, default=200, help="max TCP streams to follow (default 200)")
     ap.add_argument("--detect", action="store_true", help="only print the detected module")

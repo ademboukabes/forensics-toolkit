@@ -17,6 +17,18 @@ echo "[*] generating challenges"
 bash "$HERE/gen_files.sh" "$W/data" >/dev/null 2>&1 || { echo "[-] generator failed"; exit 1; }
 python3 -I "$HERE/gen_pcap.py" "$W/data" >/dev/null 2>&1 || { echo "[-] pcap generator failed"; exit 1; }
 
+# damaged captures: the DNS exfiltration flag needs tshark, so it is only
+# found if the capture was repaired first
+python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(b'\0\0\0\0'+d[4:])" \
+  "$W/data/net.pcap" "$W/data/broken_header.pcap"
+editcap -F pcapng "$W/data/net.pcap" "$W/data/tmp.pcapng" && \
+  python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(b'xxxx'+d[4:])" \
+    "$W/data/tmp.pcapng" "$W/data/broken_block.pcapng" && rm -f "$W/data/tmp.pcapng"
+
+declare -A ARGS=(
+  [locked.7z]="-P TopS3cret"
+)
+
 declare -A EXPECT=(
   [appended_zip.png]="flag{zip_after_iend}"
   [audio.wav]="flag{wav_steghide}"
@@ -27,13 +39,23 @@ declare -A EXPECT=(
   [net.pcap]="flag{http_export_object} flag{tcp_stream_rot13} flag{dns_exfiltration_via_subdomains} flag{icmp_tunnel}"
   [usb.pcap]="flag{usb_k3yb0ard_1s_l0gged}"
   [disk.img]="flag{deleted_but_not_gone} flag{bash_history_b64}"
+  [xor.bin]="flag{single_byte_xor_k3y}"
+  [beacon.log]="flag{hex_xor_base64_layers}"
+  [nested.tar.gz]="flag{nested_archive_infected}"
+  [locked.7z]="flag{password_given_on_cli}"
+  [broken_header.pcap]="flag{dns_exfiltration_via_subdomains}"
+  [broken_block.pcapng]="flag{dns_exfiltration_via_subdomains}"
 )
 
 fail=0; total=0
-for f in appended_zip.png audio.wav exif.jpg lsb.bmp steghide_empty.jpg steghide_pass.jpg net.pcap usb.pcap disk.img; do
+for f in appended_zip.png audio.wav exif.jpg lsb.bmp steghide_empty.jpg steghide_pass.jpg net.pcap usb.pcap disk.img \
+         xor.bin beacon.log nested.tar.gz locked.7z broken_header.pcap broken_block.pcapng; do
   SECONDS=0
-  python3 -I /opt/ftk/forensic.py "$W/data/$f" -o "$W/out" -q -t 120 -w "$W/data/wordlist.txt" >"$W/$f.log" 2>&1
-  found=$(cat "$W"/out/*_"$f"_*/summary.json 2>/dev/null)
+  # one output dir per target: archives add the reports of their extracted files
+  # shellcheck disable=SC2086
+  python3 -I /opt/ftk/forensic.py "$W/data/$f" -o "$W/out/$f" -q -t 120 -w "$W/data/wordlist.txt" \
+    ${ARGS[$f]:-} >"$W/$f.log" 2>&1
+  found=$(find "$W/out/$f" -name summary.json -exec cat {} + 2>/dev/null)
   for flag in ${EXPECT[$f]}; do
     total=$((total + 1))
     if grep -qF "$flag" <<<"$found"; then
