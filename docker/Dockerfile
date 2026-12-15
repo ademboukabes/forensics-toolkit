@@ -82,6 +82,12 @@ RUN pip install --no-cache-dir "regipy[cli]" && \
     pip install --no-cache-dir --force-reinstall --no-deps \
       "python-evtx @ git+https://github.com/williballenthin/python-evtx"
 
+# --- added later, kept in their own layer so earlier layers stay cached -------------
+#     pcapfix: repairs damaged captures; Compress::Raw::Lzma: needed by 7z2john.pl
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pcapfix libcompress-raw-lzma-perl \
+    && rm -rf /var/lib/apt/lists/*
+
 # --- the toolkit ------------------------------------------------------------------
 COPY forensic.py requirements.txt /opt/ftk/
 COPY automation-scripts /opt/ftk/automation-scripts

@@ -68,5 +68,30 @@ SIZE=$(( (163840 - 63488) * 512 / 1024 ))
 mkfs.ext4 -q -d e ext.img "${SIZE}k"
 dd if=ext.img of="$O/disk.img" bs=512 seek=63488 conv=notrunc status=none
 
+# ---------- XOR ----------
+python3 - "$O" <<'EOF'
+import base64, random, sys
+o = sys.argv[1]
+rnd = random.Random(7)
+junk = lambda n: bytes(rnd.randrange(256) for _ in range(n))
+x = lambda d, k: bytes(b ^ k for b in d)
+# single-byte XOR inside binary noise
+open(f"{o}/xor.bin", "wb").write(junk(20000) + x(b"flag{single_byte_xor_k3y}", 0x5C) + junk(20000))
+# a beacon log carrying hex(xor(base64(flag)))
+layer = x(base64.b64encode(b"flag{hex_xor_base64_layers}"), 0x42).hex()
+lines = [f"2026-01-01T10:00:{i:02d} beacon id={junk(8).hex()} data={junk(24).hex()}" for i in range(40)]
+lines.insert(23, f"2026-01-01T10:00:23 beacon id={junk(8).hex()} data={layer}")
+open(f"{o}/beacon.log", "w").write("\n".join(lines) + "\n")
+EOF
+
+# ---------- archives ----------
+mkdir -p a && cd a
+echo "config backup $(echo -n 'flag{nested_archive_infected}' | base64)" > secret.txt
+zip -q -P infected inner.zip secret.txt
+tar czf "$O/nested.tar.gz" inner.zip
+echo "flag{password_given_on_cli}" > s7.txt
+7z a -pTopS3cret -mhe=on "$O/locked.7z" s7.txt >/dev/null
+cd ..
+
 rm -rf "$T"
 ls -la "$O"

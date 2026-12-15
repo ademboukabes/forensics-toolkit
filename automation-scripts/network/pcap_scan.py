@@ -7,6 +7,7 @@
 - Exported objects (HTTP, SMB, FTP-DATA, TFTP, IMF, DICOM).
 - Follows TCP streams, extracts ICMP payloads (exfiltration).
 - Decodes USB HID keyboard captures into typed text.
+- Repairs corrupted captures (bad header, broken blocks, truncated) with pcapfix first.
 """
 
 import argparse
@@ -241,12 +242,65 @@ def usb_keyboard(ctx, protos):
     ctx.hunt(text, "usb_keyboard.txt")
 
 
+PCAP_MAGICS = (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d")
+PCAPNG_SHB = b"\x0a\x0d\x0d\x0a"
+PCAPNG_BOM = (b"\x4d\x3c\x2b\x1a", b"\x1a\x2b\x3c\x4d")  # byte-order magic, offset 8 of the SHB
+
+
+def looks_pcapng(path, head):
+    return (head[:4] == PCAPNG_SHB or head[8:12] in PCAPNG_BOM
+            or path.lower().endswith(".pcapng") or PCAPNG_SHB in head[:4096])
+
+
+def capture_ok(ctx, path, label):
+    """True if capinfos reads the whole capture without error and finds packets."""
+    rc, out = ctx.run(label, ["capinfos", "-c", "-M", path], None, hunt=False)
+    if rc is None:  # capinfos missing: trust the magic
+        return True
+    m = re.search(r"Number of packets:\s*(\d+)", out)
+    return rc == 0 and bool(m) and int(m.group(1)) > 0
+
+
+def repair(ctx):
+    """Run pcapfix on a damaged capture and switch the analysis to the fixed file.
+
+    Damaged = unknown magic, or capinfos fails (broken blocks, truncated file).
+    """
+    with open(ctx.target, "rb") as fh:
+        head = fh.read(4096)
+    valid_magic = head[:4] in PCAP_MAGICS or head[:4] == PCAPNG_SHB
+    if valid_magic and capture_ok(ctx, ctx.target, "capinfos check"):
+        return
+    ctx.note("Capture looks damaged " + ("(unknown magic)" if not valid_magic else "(capinfos error)")
+             + ": trying pcapfix")
+    if not which("pcapfix"):
+        ctx.tools["pcapfix"] = "missing (pcapfix)"
+        warn("pcapfix not installed (apt install pcapfix): analysing the damaged file as is")
+        return
+    modes = [["-n"], []] if looks_pcapng(ctx.target, head) else [[], ["-n"]]
+    for mode in modes:
+        fixed = ctx.path("fixed_" + safe_name(os.path.basename(ctx.target)))
+        if os.path.exists(fixed):
+            os.remove(fixed)
+        label = "pcapfix" + (" -n (pcapng)" if mode else " (pcap)")
+        ctx.run(label, ["pcapfix", *mode, "-o", fixed, ctx.target], label.replace(" ", "_") + ".txt",
+                hunt=False)
+        if os.path.isfile(fixed) and capture_ok(ctx, fixed, "capinfos check (fixed)"):
+            ctx.note(f"Capture repaired by {label} -> {os.path.basename(fixed)}: analysing the fixed file")
+            ctx.artifact(fixed, "repaired capture")
+            ctx.hunt_path(ctx.target, "raw original capture")
+            ctx.target = fixed
+            return
+    ctx.note("pcapfix could not repair the capture: analysing it as is (see pcapfix_*.txt)")
+
+
 def scan(ctx, max_streams=200):
     if not which("tshark"):
         warn("tshark not installed: only the raw flag hunt will run (apt install tshark / brew install wireshark)")
         ctx.tools["tshark"] = "missing (tshark)"
         ctx.hunt_path(ctx.target, "raw pcap")
         return ctx.write_summary()
+    repair(ctx)
     protos = overview(ctx)
     application_layer(ctx)
     credentials(ctx)

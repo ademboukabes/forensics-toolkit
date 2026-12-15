@@ -7,7 +7,7 @@
 
 Automates the first hour of a forensics challenge. Point it at a file: it detects what it is, runs the right tools in the right order, extracts everything it can and **hunts for the flag in every output**, decoded or not.
 
-Ships with a **ready-to-use Docker environment** (42 tools, native on Apple Silicon) and the `ftk` command to drive it from macOS or Linux.
+Ships with a **ready-to-use Docker environment** (44 tools, native on Apple Silicon) and the `ftk` command to drive it from macOS or Linux.
 
 Built for CTFs (intermediate to hard forensics) and first-pass DFIR triage.
 
@@ -51,8 +51,8 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 
 ## Highlights
 
-- **One command**: detects PCAP/PCAPNG, memory dump, disk image, image/audio or generic file and runs the matching module. Several files or whole folders at once.
-- **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, `base64`, `base64url`, `hex`, `base32` and nested encodings (`base64>hex`...), in ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file.
+- **One command**: detects PCAP/PCAPNG (damaged ones too), memory dump, disk image, image/audio, archive or generic file and runs the matching module. Several files or whole folders at once.
+- **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, **single-byte XOR** (any key, found in linear time from the known prefix), `base64`, `base64url`, `hex`, `base32` and nested encodings, XORed layers included (`hex>xor(0x42)>base64`...), in ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file.
 - **Safe execution**: no shell (file names with spaces or `;` are harmless), per-tool timeout, stderr kept, missing tools skipped and reported.
 - **Reports**: one folder per target with every raw output, extracted files, `summary.md` and `summary.json`.
 - **Tested on real tools**: Debian container with tshark, Volatility 3, Sleuth Kit, binwalk, zsteg, steghide, stegseek, on generated challenges and on the public `cridex.vmem` sample.
@@ -61,9 +61,10 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 
 | Module | What it does | Tools |
 | :--- | :--- | :--- |
+| **Archive** | zip, 7z, rar, tar, gzip, bzip2, xz, zstd, cab: listing, comments, extraction (no password, `--password` values, classic ones like `infected`), **nested archives** (each extracted file goes to its module), mixed archives keep their clear entries; if still locked: john hash (`zip2john`, `7z2john`, `rar2john`) and a **bkcrack** hint for ZipCrypto | `7z`, John the Ripper |
 | **Disk / generic** | type, MD5/SHA1/SHA256, EXIF, full ASCII + UTF-16 strings, binwalk + extraction, foremost carving. On disk images: partitions, file systems, full and **deleted** file listings, interesting paths (shell histories, hives, EVTX, Desktop, `.kdbx`...), file recovery | `file`, `exiftool`, `binwalk`, `foremost`, Sleuth Kit |
 | **Memory** | OS detection (Windows/Linux/macOS), ~20 Volatility 3 plugins **in parallel** (names matched to the installed version), suspicious processes, malfind summary, `powershell -enc` decoding, automatic `dumpfiles` of user files and executables dropped in AppData/Temp (Vista+ and XP paths), raw dump flag hunt | Volatility 3 |
-| **Network** | capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding** | `tshark`, `capinfos` |
+| **Network** | **damaged capture repair** (pcapfix, bad header / broken blocks / truncated), capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding** | `tshark`, `capinfos`, `pcapfix` |
 | **Stego** | EXIF, `pngcheck`, **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, audio spectrogram | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, Pillow |
 
 ## The `ftk` command
@@ -74,7 +75,7 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 | `ftk shell [dir]` | interactive Linux shell, current folder (or `dir`) mounted on `/work` |
 | `ftk analyse <files...> [options]` | run the toolkit, same options as below, reports in `./ftk-reports` |
 | `ftk run <cmd...>` | run one command in the container; piped input works (`cat x \| ftk run base64 -d`) |
-| `ftk doctor` | check all 42 tools and the Docker RAM |
+| `ftk doctor` | check all 44 tools and the Docker RAM |
 | `ftk selftest` | unit tests + generated challenges, checks every flag is found |
 | `ftk install` | symlink `ftk` into your PATH |
 | `ftk update` | `git pull` + rebuild |
@@ -96,18 +97,19 @@ forensic ./files --detect                  # only show the detected types
 
 | Option | Meaning |
 | :--- | :--- |
-| `-p, --prefix` | flag prefix, repeatable (`-p shellmates -p ctf`). Default: `flag ctf htb thm picoctf ductf csawctf` |
+| `-p, --prefix` | flag prefix, repeatable (`-p shellmates -p ctf`). Default: `flag ctf shellmates htb thm picoctf ductf csawctf` |
 | `-r, --regex` | custom flag regex (overrides `--prefix`) |
-| `-m, --module` | `auto` (default), `disk`, `memory`, `network`, `stego`, `generic` |
+| `-m, --module` | `auto` (default), `archive`, `disk`, `memory`, `network`, `stego`, `generic` |
 | `-t, --timeout` | per-tool timeout in seconds (default 300) |
 | `-j, --jobs` | parallel Volatility plugins (default 4) |
 | `-w, --wordlist` | wordlist for stegseek (default: rockyou if found) |
+| `-P, --password` | password to try on archives and steghide, repeatable |
 | `--vol` | Volatility command, e.g. `--vol "python3 /opt/volatility3/vol.py"` |
 | `--streams` | max TCP streams to follow (default 200) |
 | `--no-extract` | no carving / extraction (faster on huge images) |
 | `-o, --out` | report folder (default `reports`, `ftk-reports` with `ftk analyse`) |
 
-Each module also runs on its own: `automation-scripts/{disk/disk_scan.py, memory/memory_scan.py, network/pcap_scan.py, steganography/stego_scan.py} <file>`.
+Each module also runs on its own: `automation-scripts/{archive/archive_scan.py, disk/disk_scan.py, memory/memory_scan.py, network/pcap_scan.py, steganography/stego_scan.py} <file>`.
 
 ## Output
 
@@ -152,7 +154,7 @@ ftk selftest                                 # full end-to-end test in the conta
 python -m unittest discover -s tests -v      # unit tests only, no external tool needed
 ```
 
-`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **42/42 tools ok, 22 unit tests, 13/13 flags in about 65 s**.
+`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **44/44 tools ok, 35 unit tests, 19/19 flags**.
 
 | Challenge | Hidden with |
 | :--- | :--- |
@@ -164,6 +166,11 @@ python -m unittest discover -s tests -v      # unit tests only, no external tool
 | `net.pcap` | HTTP file download, rot13 TCP stream, DNS exfiltration, ICMP tunnel |
 | `usb.pcap` | USB keyboard capture |
 | `disk.img` | deleted file on FAT, base64 in an ext4 `.bash_history` |
+| `xor.bin` | single-byte XOR in binary noise |
+| `beacon.log` | `hex(xor(base64(flag)))` among random hex beacons |
+| `nested.tar.gz` | tar.gz > zip with the password `infected` > base64 |
+| `locked.7z` | 7z with encrypted headers, password given with `-P` |
+| `broken_header.pcap` / `broken_block.pcapng` | damaged captures, flag only reachable once repaired (DNS exfiltration) |
 
 ## Tips and known limits
 
@@ -181,6 +188,7 @@ forensics-toolkit/
 ├── ftk                      # Docker environment command (macOS / Linux)
 ├── forensic.py              # toolkit CLI + type detection
 ├── automation-scripts/
+│   ├── archive/             # zip / 7z / rar / tar... extraction
 │   ├── common/utils.py      # safe runner, flag hunter, strings, reports
 │   ├── disk/                # disk images & generic files
 │   ├── memory/              # Volatility 3 automation
@@ -201,7 +209,8 @@ forensics-toolkit/
 - [x] Docker environment, `ftk` command, doctor and selftest
 - [ ] Windows artefacts module: EVTX through Hayabusa, registry through RegRipper/regipy, prefetch, MFT timeline (tools already in the image)
 - [ ] Documents module: `olevba`, `pdf-parser` (tools already in the image)
-- [ ] Archives module: `*2john` hash extraction, `bkcrack` known-plaintext helper
+- [x] Archives module: nested extraction, passwords, `*2john` hash extraction, `bkcrack` hint
+- [x] Single-byte XOR in the flag hunter, damaged capture repair
 - [ ] TLS decryption when an `SSLKEYLOGFILE` is provided
 - [ ] Suspicion scoring
 

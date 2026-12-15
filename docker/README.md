@@ -47,7 +47,7 @@ cp chall.tar /scratch/ && cd /scratch && tar xf chall.tar
 | Triage | file, exiftool, binwalk, foremost, 7z, unar, qpdf, poppler (pdftotext), xxd, strings |
 | Disk | Sleuth Kit, ewf-tools (E01), testdisk / photorec, Dissect (`target-query`, `target-shell`) |
 | Memory | Volatility 3 (+ pycryptodome, yara-python), pypykatz |
-| Network | tshark, capinfos, tcpflow, ngrep, scapy, pyshark |
+| Network | tshark, capinfos, pcapfix, tcpflow, ngrep, scapy, pyshark |
 | Stego / media | pngcheck, zsteg, steghide, stegseek, sox, ffmpeg, ImageMagick |
 | Windows artefacts | Hayabusa (EVTX + Sigma), python-evtx, RegRipper (`rip`), regipy |
 | Documents | oletools (`olevba`...), pdf-parser, pdfid, oledump |

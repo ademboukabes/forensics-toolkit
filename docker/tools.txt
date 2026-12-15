@@ -6,6 +6,7 @@ binwalk|triage|binwalk --help
 foremost|triage|foremost -V
 7z|triage|7z i
 unar|triage|unar -v
+7z2john|archive|perl -MCompress::Raw::Lzma -e 1
 qpdf|triage|qpdf --version
 pdftotext|triage|pdftotext -v
 mmls|disk|mmls -V
@@ -18,6 +19,7 @@ vol|memory|vol -h
 pypykatz|memory|pypykatz --help
 tshark|network|tshark -v
 capinfos|network|capinfos -v
+pcapfix|network|command -v pcapfix
 tcpflow|network|command -v tcpflow
 ngrep|network|ngrep -V
 scapy|network|python3 -c "import scapy"

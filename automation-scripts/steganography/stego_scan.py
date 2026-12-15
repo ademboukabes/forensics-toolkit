@@ -171,6 +171,8 @@ def scan(ctx):
             ctx.note("steghide extracted data with an EMPTY password -> steghide_emptypass.out")
             ctx.artifact(out, "steghide, empty password")
             ctx.hunt_path(out, "steghide_emptypass.out")
+        elif steghide_given_passwords(ctx, t):
+            pass
         else:
             ctx.run("stegseek seed", ["stegseek", "--seed", "-sf", t], "stegseek_seed.txt")
             wl = find_wordlist(ctx.wordlist)
@@ -195,6 +197,20 @@ def scan(ctx):
 
     pillow_analysis(ctx, k)
     return ctx.write_summary()
+
+
+def steghide_given_passwords(ctx, t):
+    """Try the passwords given with --password. True if one works."""
+    for i, pw in enumerate(p for p in ctx.passwords if p):
+        out = ctx.path(f"steghide_password{i + 1}.out")
+        rc, _ = ctx.run(f"steghide (--password #{i + 1})",
+                        ["steghide", "extract", "-sf", t, "-p", pw, "-xf", out, "-f"], None)
+        if rc == 0 and os.path.isfile(out):
+            ctx.note(f"steghide extracted data with the given password #{i + 1} -> {os.path.basename(out)}")
+            ctx.artifact(out, "steghide, given password")
+            ctx.hunt_path(out, os.path.basename(out))
+            return True
+    return False
 
 
 def main(argv=None):
