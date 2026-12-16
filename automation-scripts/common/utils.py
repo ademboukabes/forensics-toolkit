@@ -114,13 +114,20 @@ def xor_known_prefix(data, needles, flag_re_bytes, window=260):
                 continue  # plain text: the normal hunt reports it
             chunk = data[i:i + window].translate(_XOR_TABLES[key])
             m = flag_re_bytes.match(chunk)
-            if m:
+            # random data matches a short XORed prefix now and then: a real flag is
+            # printable text, a chance match is followed by binary garbage
+            if m and not m.group(0).translate(None, _FLAG_CHARS):
                 found.append((key, m.group(0)))
     return found
 
 
 _PRINTABLE = bytes(list(range(32, 127)) + [9, 10, 13])
+_FLAG_CHARS = bytes(range(33, 127))
 _XOR_TABLES = [bytes(b ^ k for b in range(256)) for k in range(256)]
+
+
+def _printable_ratio_fast(data):
+    return 1 - len(data.translate(None, _PRINTABLE)) / len(data) if data else 0.0
 
 
 def _xor_printable_keys(raw, limit=3):
@@ -344,6 +351,7 @@ class Context:
         self.jobs = max(1, jobs)
         self.quiet = quiet
         self.passwords = list(passwords or [])
+        self.children = []  # extracted/carved files to send to their own module
         self.flags = []
         self.notes = []
         self.artifacts = []
@@ -382,8 +390,24 @@ class Context:
         with self._lock:
             self.artifacts.append({"path": path, "desc": desc})
 
+    def add_child(self, path):
+        with self._lock:
+            self.children.append(path)
+
     def hunt(self, text, source):
         self.add_flags(hunt_text(text, self.flag_re, source, needles=self.xor_needles))
+
+    def hunt_bytes(self, data, source, xor_max=64 * 1024):
+        """Hunt in raw bytes: as text (encodings, known-prefix XOR) and, when the
+        data is binary, after every single-byte XOR key that makes it text
+        (so an XORed base64 layer is decoded too)."""
+        text = data.decode("latin-1")
+        self.hunt(text, source)
+        if 8 <= len(data) <= xor_max and _printable_ratio_fast(data) < 0.85:
+            for key, out in _xor_printable_keys(data):
+                for f in hunt_text(out.decode("latin-1"), self.flag_re, source, needles=self.xor_needles):
+                    f["encoding"] = f"xor(0x{key:02x})" + ("" if f["encoding"] == "plain" else ">" + f["encoding"])
+                    self.add_flags([f])
 
     def hunt_path(self, path, source=None, decode_max=5 * 1024 * 1024):
         """Raw ASCII/UTF-16 hunt on any file, plus decoders on small files."""
@@ -605,6 +629,7 @@ def hunt_dir(ctx, directory, label, max_size=512 * 1024 * 1024):
             except OSError:
                 continue
             count += 1
+            ctx.add_child(p)
             ctx.hunt_path(p)
             # names can hold the flag too
             ctx.hunt(name, f"{label} filename")

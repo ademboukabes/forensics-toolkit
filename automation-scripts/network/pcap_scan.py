@@ -8,6 +8,10 @@
 - Follows TCP streams, extracts ICMP payloads (exfiltration).
 - Decodes USB HID keyboard captures into typed text.
 - Repairs corrupted captures (bad header, broken blocks, truncated) with pcapfix first.
+- Covert channels: header fields, payload columns and timing of every packet
+  group rebuilt into byte streams and hunted (see covert.py).
+- ICS / IoT: Modbus, S7comm, DNP3 detected on any port (decode as), Modbus
+  register values rebuilt as text, verbose dumps of the ICS protocols present.
 """
 
 import argparse
@@ -21,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common.utils import (add_common_args, context_from_args, hunt_dir,  # noqa: E402
                           safe_name, warn, which)
+from network import covert, ics  # noqa: E402
 
 EXPORT_PROTOCOLS = ["http", "smb", "ftp-data", "tftp", "imf", "dicom"]
 FOLLOW_BATCH = 20
@@ -41,7 +46,8 @@ HID_KEYS.update({58 + i: (f"[F{i + 1}]", f"[F{i + 1}]") for i in range(12)})
 
 
 def tshark(ctx, label, args, outfile, **kw):
-    return ctx.run(label, ["tshark", "-n", "-r", ctx.target, *args], outfile, **kw)
+    decode_as = getattr(ctx, "decode_as", [])
+    return ctx.run(label, ["tshark", "-n", "-r", ctx.target, *decode_as, *args], outfile, **kw)
 
 
 def fields(ctx, label, display_filter, field_list, outfile):
@@ -298,10 +304,21 @@ def scan(ctx, max_streams=200):
     if not which("tshark"):
         warn("tshark not installed: only the raw flag hunt will run (apt install tshark / brew install wireshark)")
         ctx.tools["tshark"] = "missing (tshark)"
+        covert.analyse(ctx)  # pure Python, no tshark needed
         ctx.hunt_path(ctx.target, "raw pcap")
         return ctx.write_summary()
     repair(ctx)
+    pkts = covert.analyse(ctx)
+    rules = ics.detect_decode_as(pkts)
+    del pkts
+    if rules:
+        ctx.decode_as = ics.decode_as_args(rules)
+        ctx.note("Protocol on a non-standard port, decoded as: "
+                 + ", ".join(f"{t.upper()} {port} -> {proto}" for t, port, proto in rules))
     protos = overview(ctx)
+    if protos & {"mbtcp", "modbus"}:
+        ics.modbus(ctx, tshark)
+    ics.verbose_dumps(ctx, tshark, protos)
     application_layer(ctx)
     credentials(ctx)
     export_objects(ctx)

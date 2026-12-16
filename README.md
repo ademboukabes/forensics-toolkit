@@ -53,6 +53,8 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 
 - **One command**: detects PCAP/PCAPNG (damaged ones too), memory dump, disk image, image/audio, archive or generic file and runs the matching module. Several files or whole folders at once.
 - **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, **single-byte XOR** (any key, found in linear time from the known prefix), `base64`, `base64url`, `hex`, `base32` and nested encodings, XORed layers included (`hex>xor(0x42)>base64`...), in ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file.
+- **Nothing left unopened**: files carved or extracted by any module (binwalk, foremost, disk recovery, exported HTTP objects, data after an image, archive content) are sent to their own module: a pcap in a zip appended to a PNG gets the full network analysis. Same content is never analysed twice.
+- **Covert channels and ICS**: header fields, payload columns and timing of every packet group rebuilt and hunted, Modbus / S7comm / DNP3 recognised on any port.
 - **Safe execution**: no shell (file names with spaces or `;` are harmless), per-tool timeout, stderr kept, missing tools skipped and reported.
 - **Reports**: one folder per target with every raw output, extracted files, `summary.md` and `summary.json`.
 - **Tested on real tools**: Debian container with tshark, Volatility 3, Sleuth Kit, binwalk, zsteg, steghide, stegseek, on generated challenges and on the public `cridex.vmem` sample.
@@ -64,7 +66,7 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 | **Archive** | zip, 7z, rar, tar, gzip, bzip2, xz, zstd, cab: listing, comments, extraction (no password, `--password` values, classic ones like `infected`), **nested archives** (each extracted file goes to its module), mixed archives keep their clear entries; if still locked: john hash (`zip2john`, `7z2john`, `rar2john`) and a **bkcrack** hint for ZipCrypto | `7z`, John the Ripper |
 | **Disk / generic** | type, MD5/SHA1/SHA256, EXIF, full ASCII + UTF-16 strings, binwalk + extraction, foremost carving. On disk images: partitions, file systems, full and **deleted** file listings, interesting paths (shell histories, hives, EVTX, Desktop, `.kdbx`...), file recovery | `file`, `exiftool`, `binwalk`, `foremost`, Sleuth Kit |
 | **Memory** | OS detection (Windows/Linux/macOS), ~20 Volatility 3 plugins **in parallel** (names matched to the installed version), suspicious processes, malfind summary, `powershell -enc` decoding, automatic `dumpfiles` of user files and executables dropped in AppData/Temp (Vista+ and XP paths), raw dump flag hunt | Volatility 3 |
-| **Network** | **damaged capture repair** (pcapfix, bad header / broken blocks / truncated), capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding** | `tshark`, `capinfos`, `pcapfix` |
+| **Network** | **damaged capture repair** (pcapfix, bad header / broken blocks / truncated), **covert channel hunting** (IP ID, TTL, ToS, IPv6 flow label and extension header options, TCP seq / ack / window / urgent / options, ICMP id / seq, UDP source port, payload columns, inter-arrival timing; packets split per port, length and rare message type, re-sorted by any counter field; results in `covert_channels.txt`), **ICS / IoT**: Modbus, S7comm, DNP3 detected on non-standard ports and decoded, Modbus register writes and reads rebuilt as text, verbose dumps of S7comm, DNP3, EtherNet/IP, CIP, HART-IP, BACnet, IEC 104, OPC UA, MQTT, CoAP, GOOSE..., capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding** | `tshark`, `capinfos`, `pcapfix` |
 | **Stego** | EXIF, `pngcheck`, **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, audio spectrogram | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, Pillow |
 
 ## The `ftk` command
@@ -154,7 +156,7 @@ ftk selftest                                 # full end-to-end test in the conta
 python -m unittest discover -s tests -v      # unit tests only, no external tool needed
 ```
 
-`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **44/44 tools ok, 35 unit tests, 19/19 flags**.
+`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **44/44 tools ok, 49 unit tests, 26/26 flags**.
 
 | Challenge | Hidden with |
 | :--- | :--- |
@@ -171,6 +173,13 @@ python -m unittest discover -s tests -v      # unit tests only, no external tool
 | `nested.tar.gz` | tar.gz > zip with the password `infected` > base64 |
 | `locked.7z` | 7z with encrypted headers, password given with `-P` |
 | `broken_header.pcap` / `broken_block.pcapng` | damaged captures, flag only reachable once repaired (DNS exfiltration) |
+| `ipv6_options.pcap` | `xor(base64(flag))` in IPv6 hop-by-hop PadN options, sent out of order among normal pings |
+| `ttl_bits.pcap` | flag bits in the TTL (64 / 128) |
+| `ip_id.pcap` | 2 flag bytes per IP ID of TCP SYNs |
+| `modbus_port.pcap` | Modbus/TCP on port 5020, one character per register write between read polls |
+| `custom_proto.pcap` | custom UDP protocol: 3 bytes in a rare message type among 500 normal messages, ids shuffled |
+| `icmp_timing.pcap` | flag bits in the delay between ICMP echo requests |
+| `image_with_capture.png` | PNG + appended zip holding a capture (TTL bits): stego > archive > network |
 
 ## Tips and known limits
 
@@ -192,7 +201,7 @@ forensics-toolkit/
 │   ├── common/utils.py      # safe runner, flag hunter, strings, reports
 │   ├── disk/                # disk images & generic files
 │   ├── memory/              # Volatility 3 automation
-│   ├── network/             # tshark automation
+│   ├── network/             # tshark automation, pcap reader, covert channels, ICS
 │   └── steganography/       # image / audio stego
 ├── docker/
 │   ├── Dockerfile           # the CTF environment image
@@ -211,6 +220,7 @@ forensics-toolkit/
 - [ ] Documents module: `olevba`, `pdf-parser` (tools already in the image)
 - [x] Archives module: nested extraction, passwords, `*2john` hash extraction, `bkcrack` hint
 - [x] Single-byte XOR in the flag hunter, damaged capture repair
+- [x] Covert channel hunting, ICS protocols on any port, carved files sent to their module
 - [ ] TLS decryption when an `SSLKEYLOGFILE` is provided
 - [ ] Suspicion scoring
 
