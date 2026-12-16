@@ -9,6 +9,7 @@
 """
 
 import argparse
+import hashlib
 import os
 import sys
 
@@ -24,7 +25,11 @@ from steganography import stego_scan  # noqa: E402
 
 MEMORY_EXT = {".raw", ".mem", ".vmem", ".dmp", ".lime", ".mddramimage", ".bin", ".core", ".vmss", ".vmsn"}
 DISK_EXT = {".dd", ".img", ".e01", ".ex01", ".vhd", ".vhdx", ".vmdk", ".iso", ".001", ".aff"}
-MAX_DEPTH = 4  # archive inside archive inside ...
+MAX_DEPTH = 4         # archive inside archive inside ...
+MAX_CHILDREN = 40     # carved/extracted files sent to a module, per target
+MAX_STEGO_CHILDREN = 10  # a disk image can hold hundreds of icons
+CHILD_PRIORITY = {"archive": 0, "network": 1, "memory": 2, "disk": 3, "stego": 4}
+_seen_hashes = set()  # never analyse the same content twice in one run
 STEGO_KINDS = {"png", "jpg", "gif", "bmp", "wav", "au", "flac", "ogg", "mp3"}
 
 
@@ -63,26 +68,78 @@ def detect(path):
     return "generic"
 
 
+def content_id(path):
+    """Cheap identity: size + SHA-1 of the first and last MiB."""
+    h = hashlib.sha1()
+    size = os.path.getsize(path)
+    h.update(str(size).encode())
+    with open(path, "rb") as fh:
+        h.update(fh.read(1 << 20))
+        if size > 2 << 20:
+            fh.seek(-(1 << 20), os.SEEK_END)
+            h.update(fh.read())
+    return h.hexdigest()
+
+
+def pick_children(paths):
+    """Carved/extracted files worth a specialised module, most promising first."""
+    typed = []
+    for c in dict.fromkeys(paths):
+        if os.path.isfile(c) and not os.path.islink(c):
+            m = detect(c)
+            if m in CHILD_PRIORITY:
+                typed.append((CHILD_PRIORITY[m], m, c))
+    typed.sort(key=lambda t: t[0])
+    out, stego = [], 0
+    for _, m, c in typed:
+        if m == "stego":
+            stego += 1
+            if stego > MAX_STEGO_CHILDREN:
+                continue
+        out.append(c)
+    return out
+
+
 def run_one(path, args, depth=0):
+    """Analyse one file, then the files extracted from it (depth-limited)."""
+    try:
+        cid = content_id(path)
+    except OSError as e:
+        bad(f"cannot read {path}: {e}")
+        return
+    if depth and cid in _seen_hashes:
+        return  # carved copy of something already analysed
+    _seen_hashes.add(cid)
+
     # a forced module applies to the given files, not to what is extracted from them
     module = detect(path) if args.module == "auto" or depth else args.module
     info(f"{path} -> module '{module}'")
+    ctx = context_from_args(args, path, module)
+    children = []
     if module == "archive":
-        files = archive_scan.scan(context_from_args(args, path, "archive"))
-        if depth >= MAX_DEPTH:
-            warn(f"archive nesting deeper than {MAX_DEPTH}: content not analysed")
-            return
-        for f in files:
-            print()
-            run_one(f, args, depth + 1)
-    elif module == "network":
-        pcap_scan.scan(context_from_args(args, path, "network"), args.streams)
-    elif module == "memory":
-        memory_scan.scan(context_from_args(args, path, "memory"), args.vol)
-    elif module == "stego":
-        stego_scan.scan(context_from_args(args, path, "stego"))
-    else:  # disk + generic share the same triage (disk part only triggers on images)
-        disk_scan.scan(context_from_args(args, path, "disk" if module == "disk" else "generic"))
+        children = archive_scan.scan(ctx)  # every extracted file
+    else:
+        if module == "network":
+            pcap_scan.scan(ctx, args.streams)
+        elif module == "memory":
+            memory_scan.scan(ctx, args.vol)
+        elif module == "stego":
+            stego_scan.scan(ctx)
+        else:  # disk + generic share the same triage (disk part only triggers on images)
+            disk_scan.scan(ctx)
+        # carved files: only those a specialised module can do more with
+        children = pick_children(ctx.children)
+    if not children:
+        return
+    if depth >= MAX_DEPTH:
+        warn(f"nesting deeper than {MAX_DEPTH}: {len(children)} extracted file(s) not analysed")
+        return
+    if len(children) > MAX_CHILDREN:
+        warn(f"{len(children)} extracted files: only the first {MAX_CHILDREN} are analysed")
+        children = children[:MAX_CHILDREN]
+    for c in children:
+        print()
+        run_one(c, args, depth + 1)
 
 
 def expand(targets, exclude):

@@ -20,7 +20,7 @@ sys.path.insert(0, ROOT)
 from archive import archive_scan  # noqa: E402
 from common import utils  # noqa: E402
 from memory import memory_scan  # noqa: E402
-from network import pcap_scan  # noqa: E402
+from network import covert, ics, pcap_scan, pcapreader  # noqa: E402
 from steganography import stego_scan  # noqa: E402
 
 import forensic  # noqa: E402
@@ -130,6 +130,13 @@ class XorHunt(unittest.TestCase):
         found = {f for f, _ in self.flags(layer)}
         self.assertIn(FLAG, found)
 
+    def test_xor_chance_prefix_match_is_rejected(self):
+        # "ctf{" XORed, then binary garbage up to a "}": not a flag
+        junk = bytes([0x01, 0x9C, 0x98, 0x12, 0xF4])
+        data = xor(b"ctf{", 0x52) + xor(junk, 0x52) + xor(b"}", 0x52)
+        res = utils.xor_known_prefix(data, self.needles, self.reb)
+        self.assertEqual(res, [])
+
     def test_hunt_file_xor_across_chunks(self):
         with tempfile.NamedTemporaryFile(delete=False) as fh:
             fh.write(os.urandom(5000) + xor(FLAG.encode(), 0xA5) + os.urandom(5000))
@@ -213,6 +220,155 @@ class PcapRepair(unittest.TestCase):
         self.assertTrue(pcap_scan.looks_pcapng("x.bin", b"BAD!\0\0\0\0\x4d\x3c\x2b\x1a"))
         self.assertTrue(pcap_scan.looks_pcapng("cap.PCAPNG", b"junk"))
         self.assertFalse(pcap_scan.looks_pcapng("cap.pcap", b"\xd4\xc3\xb2\xa1" + b"\0" * 20))
+
+
+def ipv4_udp(src, dst, sport, dport, payload, ttl=64, ip_id=1):
+    udp = struct.pack(">HHHH", sport, dport, 8 + len(payload), 0) + payload
+    ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), ip_id, 0, ttl, 17, 0,
+                     bytes(map(int, src.split("."))), bytes(map(int, dst.split("."))))
+    return b"\x02" * 6 + b"\x04" * 6 + b"\x08\x00" + ip + udp
+
+
+def write_pcap(path, frames, step=0.01):
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        t = 1700000000.0
+        for fr in frames:
+            if isinstance(fr, tuple):
+                t, fr = fr
+            else:
+                t += step
+            fh.write(struct.pack("<IIII", int(t), int(round((t % 1) * 1e6)), len(fr), len(fr)) + fr)
+
+
+def write_pcapng(path, frames):
+    def block(btype, body):
+        body += b"\0" * (-len(body) % 4)
+        ln = 12 + len(body)
+        return struct.pack("<II", btype, ln) + body + struct.pack("<I", ln)
+    with open(path, "wb") as fh:
+        fh.write(block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)))
+        fh.write(block(1, struct.pack("<HHI", 1, 0, 65535)))
+        for i, fr in enumerate(frames):
+            ts = (1700000000 + i) * 1000000
+            fh.write(block(6, struct.pack("<IIIII", 0, ts >> 32, ts & 0xFFFFFFFF, len(fr), len(fr)) + fr))
+
+
+def bits_of(data):
+    return [(b >> (7 - i)) & 1 for b in data for i in range(8)]
+
+
+class PcapReader(unittest.TestCase):
+    def test_pcap_and_pcapng_fields(self):
+        frames = [ipv4_udp("10.0.0.1", "10.0.0.2", 1234, 53, b"hello", ttl=77, ip_id=4242)]
+        with tempfile.TemporaryDirectory() as d:
+            for name, writer in (("a.pcap", write_pcap), ("a.pcapng", write_pcapng)):
+                path = os.path.join(d, name)
+                writer(path, frames)
+                pkts = list(pcapreader.packets(path))
+                self.assertEqual(len(pkts), 1, name)
+                p = pkts[0]
+                self.assertEqual((p.src, p.dst, p.proto_name, p.sport, p.dport), ("10.0.0.1", "10.0.0.2", "udp", 1234, 53))
+                self.assertEqual(p.fields["ip.ttl"], (77, 1))
+                self.assertEqual(p.fields["ip.id"], (4242, 2))
+                self.assertEqual(p.payload, b"hello")
+
+    def test_truncated_capture_stops_quietly(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.pcap")
+            write_pcap(path, [ipv4_udp("1.1.1.1", "2.2.2.2", 1, 2, b"x" * 50)] * 3)
+            with open(path, "r+b") as fh:
+                fh.truncate(os.path.getsize(path) - 30)
+            pkts = list(pcapreader.packets(path))
+            # the cut packet is kept with what is left of it: every byte can matter
+            self.assertEqual(len(pkts), 3)
+            self.assertEqual(len(pkts[0].payload), 50)
+            self.assertEqual(len(pkts[2].payload), 20)
+
+
+class Covert(unittest.TestCase):
+    def run_covert(self, frames):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        path = os.path.join(d, "c.pcap")
+        write_pcap(path, frames)
+        ctx = utils.Context(path, "network", out_root=d, quiet=True)
+        covert.analyse(ctx)
+        return {f["flag"] for f in ctx.flags}
+
+    def test_bits_to_bytes(self):
+        self.assertEqual(covert.bits_to_bytes(bits_of(b"Hi")), b"Hi")
+        self.assertEqual(covert.bits_to_bytes([0, 0, 0, 1, 0, 0, 1, 0], lsb_first=True), b"H")
+
+    def test_ttl_bits(self):
+        frames = [ipv4_udp("10.0.0.1", "10.0.0.2", 5000, 9999, b"ok", ttl=200 if b else 60)
+                  for b in bits_of(FLAG.encode())]
+        self.assertIn(FLAG, self.run_covert(frames))
+
+    def test_ip_id_bytes(self):
+        msg = FLAG.encode() + b"\0"
+        frames = [ipv4_udp("10.0.0.1", "10.0.0.2", 5000, 80, b"", ip_id=int.from_bytes(msg[i:i + 2], "big"))
+                  for i in range(0, len(msg) - 1, 2)]
+        self.assertIn(FLAG, self.run_covert(frames))
+
+    def test_rare_message_type_sorted_by_id(self):
+        import random
+        rnd = random.Random(3)
+        msg = FLAG.encode() + b"\0" * (-len(FLAG) % 2)
+        carriers = [b"\xAA" + bytes([7, i]) + msg[2 * i:2 * i + 2] + os.urandom(3)
+                    for i in range(len(msg) // 2)]
+        rnd.shuffle(carriers)
+        frames = [b"\xAA" + bytes([1, i & 0xFF]) + os.urandom(5) for i in range(300)]
+        for c in carriers:
+            frames.insert(rnd.randrange(len(frames)), c)
+        frames = [ipv4_udp("10.0.0.1", "10.0.0.2", 7000, 7001, f) for f in frames]
+        found = self.run_covert(frames)
+        self.assertIn(FLAG, found)
+        self.assertEqual(len(found), 1)  # no wrongly ordered variant
+
+    def test_timing_bits(self):
+        frames, t = [], 1700000000.0
+        for i, b in enumerate([0] + bits_of(FLAG.encode())):
+            t += 0.8 if b else 0.1
+            frames.append((t, ipv4_udp("10.0.0.1", "10.0.0.2", 1, 2, b"ping", ip_id=i)))
+        self.assertIn(FLAG, self.run_covert(frames))
+
+    def test_random_traffic_gives_no_flag(self):
+        frames = [ipv4_udp("10.0.0.%d" % (i % 5), "10.0.1.1", 1000 + i % 7, 53, os.urandom(40), ip_id=i)
+                  for i in range(2000)]
+        self.assertEqual(self.run_covert(frames), set())
+
+
+class Ics(unittest.TestCase):
+    def mbap(self, pdu, tid=1, unit=1):
+        return struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
+
+    def test_framing_checks(self):
+        self.assertTrue(ics._is_mbap(self.mbap(struct.pack(">BHH", 3, 0, 2))))
+        self.assertFalse(ics._is_mbap(b"GET / HTTP/1.1\r\n"))
+        self.assertTrue(ics._is_tpkt(b"\x03\x00\x00\x07\x02\xf0\x80"))
+        self.assertTrue(ics._is_dnp3(b"\x05\x64\x05\xc0\x01\x00\x00\x04\xe9\x21"))
+
+    def test_detect_decode_as_on_odd_port_only(self):
+        class P:
+            def __init__(self, sport, dport, payload):
+                self.proto, self.sport, self.dport, self.payload = 6, sport, dport, payload
+        pdu = struct.pack(">BHH", 3, 0, 2)
+        pkts = [P(40000 + i, 5020, self.mbap(pdu, tid=i)) for i in range(5)]
+        pkts += [P(40000 + i, 502, self.mbap(pdu, tid=i)) for i in range(5)]
+        rules = ics.detect_decode_as(pkts)
+        self.assertEqual(rules, [("tcp", 5020, "mbtcp")])
+        args = ics.decode_as_args(rules)
+        self.assertIn("tcp.port==5020,mbtcp", args)
+        self.assertIn("mbtcp.tcp.port:5020", args)
+
+    def test_modbus_register_writes_to_text(self):
+        tsv = "\n".join(f"{i}\t10.0.0.1\t10.0.0.9\t40000\t5020\t1\t16\t300\t{ord(c)}"
+                        for i, c in enumerate(FLAG))
+        tsv += "\n99\t10.0.0.9\t10.0.0.1\t5020\t40000\t1\t3\t\t1,2,3"
+        streams = dict(ics.modbus_streams(ics.parse_modbus_tsv(tsv)))
+        low = streams["modbus writes 10.0.0.9:5020 unit 1 register 300 (low bytes)"]
+        self.assertEqual(low, FLAG.encode())
 
 
 class Memory(unittest.TestCase):
@@ -333,6 +489,32 @@ class Detect(unittest.TestCase):
         self.assertEqual(forensic.detect(self.write(b"PK\x03\x04" + b"\0" * 100)), "archive")
         self.assertEqual(forensic.detect(self.write(b"7z\xbc\xaf\x27\x1c" + b"\0" * 100)), "archive")
         self.assertEqual(forensic.detect(self.write(b"just text")), "generic")
+
+
+class Children(unittest.TestCase):
+    def test_pick_children_types_priority_and_stego_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            def w(name, data):
+                p = os.path.join(d, name)
+                with open(p, "wb") as fh:
+                    fh.write(data)
+                return p
+            text = w("notes.txt", b"just text")
+            pcap = w("c.pcap", b"\xd4\xc3\xb2\xa1" + b"\0" * 20)
+            zp = w("a.zip", b"PK\x03\x04" + b"\0" * 100)
+            pngs = [w(f"i{i}.png", make_png()) for i in range(forensic.MAX_STEGO_CHILDREN + 5)]
+            picked = forensic.pick_children([text, *pngs, pcap, zp, zp])
+            self.assertNotIn(text, picked)
+            self.assertEqual(picked[:2], [zp, pcap])  # archives first, no duplicates
+            self.assertEqual(sum(p.endswith(".png") for p in picked), forensic.MAX_STEGO_CHILDREN)
+
+    def test_content_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            for p in (a, b):
+                with open(p, "wb") as fh:
+                    fh.write(b"same content")
+            self.assertEqual(forensic.content_id(a), forensic.content_id(b))
 
 
 class EndToEnd(unittest.TestCase):

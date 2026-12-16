@@ -16,6 +16,13 @@ echo "[+] unit tests OK"
 echo "[*] generating challenges"
 bash "$HERE/gen_files.sh" "$W/data" >/dev/null 2>&1 || { echo "[-] generator failed"; exit 1; }
 python3 -I "$HERE/gen_pcap.py" "$W/data" >/dev/null 2>&1 || { echo "[-] pcap generator failed"; exit 1; }
+python3 -I "$HERE/gen_covert.py" "$W/data" >/dev/null 2>&1 || { echo "[-] covert pcap generator failed"; exit 1; }
+
+# a capture hidden in a zip appended to an image: stego -> archive -> network
+mkdir -p "$W/nest" && cp "$W/data/ttl_bits.pcap" "$W/nest/capture.pcap" && \
+  (cd "$W/nest" && zip -q c.zip capture.pcap) && \
+  python3 -c "from PIL import Image; Image.new('RGB', (64, 64), (30, 90, 160)).save('$W/nest/base.png')" && \
+  cat "$W/nest/base.png" "$W/nest/c.zip" > "$W/data/image_with_capture.png"
 
 # damaged captures: the DNS exfiltration flag needs tshark, so it is only
 # found if the capture was repaired first
@@ -45,11 +52,20 @@ declare -A EXPECT=(
   [locked.7z]="flag{password_given_on_cli}"
   [broken_header.pcap]="flag{dns_exfiltration_via_subdomains}"
   [broken_block.pcapng]="flag{dns_exfiltration_via_subdomains}"
+  [ipv6_options.pcap]="flag{ipv6_ext_header_smuggling}"
+  [ttl_bits.pcap]="flag{ttl_b1ts}"
+  [ip_id.pcap]="flag{ip_id_covert}"
+  [modbus_port.pcap]="flag{modbus_on_port_5020}"
+  [custom_proto.pcap]="flag{needle_in_custom_proto}"
+  [icmp_timing.pcap]="flag{t1m1ng}"
+  [image_with_capture.png]="flag{ttl_b1ts}"
 )
 
 fail=0; total=0
 for f in appended_zip.png audio.wav exif.jpg lsb.bmp steghide_empty.jpg steghide_pass.jpg net.pcap usb.pcap disk.img \
-         xor.bin beacon.log nested.tar.gz locked.7z broken_header.pcap broken_block.pcapng; do
+         xor.bin beacon.log nested.tar.gz locked.7z broken_header.pcap broken_block.pcapng \
+         ipv6_options.pcap ttl_bits.pcap ip_id.pcap modbus_port.pcap custom_proto.pcap icmp_timing.pcap \
+         image_with_capture.png; do
   SECONDS=0
   # one output dir per target: archives add the reports of their extracted files
   # shellcheck disable=SC2086

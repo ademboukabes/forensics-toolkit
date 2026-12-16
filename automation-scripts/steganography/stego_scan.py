@@ -85,6 +85,7 @@ def trailing_data(ctx, k):
              f"(starts with {extra[:16]!r})")
     ctx.artifact(out, "data appended after end of image")
     ctx.hunt_path(out, "trailing_data.bin")
+    ctx.add_child(out)
 
 
 def pillow_analysis(ctx, k):
