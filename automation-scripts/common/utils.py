@@ -70,6 +70,39 @@ def build_flag_regex(prefixes=None, custom_regex=None):
     return re.compile(pattern), re.compile(pattern.encode())
 
 
+# Flags whose prefix was not given (-p forgotten, unusual format): word{...}
+# with a flag-like body. Kept apart from the real candidates.
+GENERIC_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_\\$@.#%-])([A-Za-z][A-Za-z0-9]{2,15})\{([A-Za-z0-9_!?@#&*+.\-]{5,100})\}")
+_GENERIC_STOP = {"textbf", "textit", "emph", "section", "subsection", "label", "ref", "cite", "begin", "end",
+                 "url", "href", "include", "input", "mathrm", "frac", "item", "color", "style", "class",
+                 "function", "return", "struct", "enum", "union", "if", "else", "for", "while", "do", "try",
+                 "catch", "switch", "case", "lambda", "env", "var", "let", "const", "self", "this", "new"}
+
+
+def generic_flags(text, known_re=None, limit=50):
+    """Unknown-prefix flag lookalikes in text (plain only): list of strings."""
+    out = []
+    for m in GENERIC_FLAG_RE.finditer(text):
+        prefix, body = m.group(1), m.group(2)
+        if prefix.lower() in _GENERIC_STOP:
+            continue
+        # a flag body has words joined by _ / -, or mixes letters and digits (leet)
+        if not ("_" in body or "-" in body or (re.search(r"[A-Za-z]", body) and re.search(r"\d", body))):
+            continue
+        if body.strip("_-.") == "" or len(set(body)) < 4:
+            continue
+        flag = m.group(0)
+        # a known flag, or its rot13 / reversed form (already reported decoded)
+        if known_re is not None and (known_re.fullmatch(flag) or known_re.fullmatch(codecs.encode(flag, "rot13"))
+                                     or known_re.search(flag[::-1])):
+            continue
+        if flag not in out:
+            out.append(flag)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def xor_needles(prefixes):
     """Byte strings to look for under XOR: `prefix{` in lower, upper and title case.
 
@@ -361,6 +394,8 @@ class Context:
         self.children = []  # extracted/carved files to send to their own module
         self.locked = []    # what stayed closed for lack of a secret: archive, steghide, tls
         self.flags = []
+        self.maybe = []     # flag lookalikes with an unknown prefix
+        self.generic = not flag_regex
         self.notes = []
         self.artifacts = []
         self.tools = {}  # tool label -> status
@@ -402,8 +437,30 @@ class Context:
         with self._lock:
             self.children.append(path)
 
+    def add_maybe(self, text, source):
+        if not self.generic:
+            return
+        found = generic_flags(text, self.flag_re)
+        if not found:
+            return
+        with self._lock:
+            known = {m["flag"] for m in self.maybe}
+            for flag in found:
+                if flag not in known and len(self.maybe) < 50:
+                    known.add(flag)
+                    self.maybe.append({"flag": flag, "source": source})
+                    info(f"possible flag (unknown prefix): {flag}  in {source}")
+
     def hunt(self, text, source, harvest=True):
         self.add_flags(hunt_text(text, self.flag_re, source, needles=self.xor_needles))
+        self.add_maybe(text, source)
+        # base64 / hex layers hiding a flag with an unknown prefix
+        if self.generic and len(text) <= 2 * 1024 * 1024:
+            for kind, decoded in _decode_candidates(text):
+                if "xor" in kind:
+                    continue
+                for flag in generic_flags(decoded, self.flag_re, limit=5):
+                    self.add_maybe(flag, f"{source} ({kind})")
         if harvest:
             STORE.harvest(text, f"{os.path.basename(self.target)}: {source}")
 
@@ -481,6 +538,7 @@ class Context:
             "module": self.module,
             "elapsed_seconds": elapsed,
             "flags": self.flags,
+            "possible_flags": self.maybe,
             "notes": self.notes,
             "artifacts": self.artifacts,
             "tools": self.tools,
@@ -496,6 +554,9 @@ class Context:
                 lines.append(f"- `{f['flag']}`: {f['encoding']} in `{f['source']}`")
         else:
             lines.append("- none found automatically")
+        if self.maybe:
+            lines += ["", "## Possible flags (prefix not given)"]
+            lines += [f"- `{m['flag']}` in `{m['source']}`" for m in self.maybe]
         lines += ["", "## Notes"] + ([f"- {n}" for n in self.notes] or ["- none"])
         lines += ["", "## Extracted artifacts"]
         lines += [f"- `{a['path']}` {a['desc']}" for a in self.artifacts] or ["- none"]
@@ -516,6 +577,11 @@ class Context:
                 print("    " + _c("1;32", u))
         else:
             warn("No flag found automatically: check the notes and raw outputs.")
+        other = [m["flag"] for m in self.maybe if m["flag"] not in {f["flag"] for f in self.flags}]
+        if other:
+            warn("Possible flags with a prefix you did not give (rerun with -p <prefix> to hunt it in every encoding):")
+            for u in other[:10]:
+                print("    " + _c("1;33", u))
         missing = [k for k, v in self.tools.items() if v.startswith("missing")]
         if missing:
             warn("Missing tools: " + ", ".join(sorted(missing)))

@@ -39,6 +39,39 @@ def make_png(width=4, height=4, trailing=b""):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"") + trailing)
 
 
+
+class GenericFlags(unittest.TestCase):
+    """Flags whose prefix was not given are reported apart, without noise."""
+
+    def setUp(self):
+        self.known, _ = utils.build_flag_regex(["flag"])
+
+    def test_unknown_prefix_found(self):
+        text = "username=admin&password=x&note=cspp{http_p0st_sn1ffed}"
+        self.assertEqual(utils.generic_flags(text, self.known), ["cspp{http_p0st_sn1ffed}"])
+        self.assertEqual(utils.generic_flags("CTF2025{l33t_h4x}x NeWcTf{some-thing-here}", self.known),
+                         ["CTF2025{l33t_h4x}", "NeWcTf{some-thing-here}"])
+
+    def test_known_prefix_not_repeated(self):
+        self.assertEqual(utils.generic_flags("flag{already_found} synt{nyernql_sbhaq}", self.known), [])
+
+    def test_code_is_not_a_flag(self):
+        noise = ("\\textbf{bold_text} ${HOME_DIR} function{a_b} obj.x{y_z} "
+                 "struct{int a; int b;} body{color:red} a{bb} word{abcdef} fa{03hd3_hn} if{some_thing} "
+                 "@media{x_y_z} #id{aa_bb} f\"{key_name}\" x{_____}")
+        self.assertEqual(utils.generic_flags(noise, self.known), [])
+
+    def test_context_reports_maybe_apart(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = utils.Context(os.path.join(d, "x.bin"), "generic", out_root=d, prefixes=["flag"], quiet=True)
+            enc = base64.b64encode(b"hidden: xyz{b64_unknown_prefix}").decode()
+            ctx.hunt("a cspp{plain_one} b " + enc, "t.txt", harvest=False)
+            self.assertEqual(ctx.flags, [])
+            self.assertEqual({m["flag"] for m in ctx.maybe}, {"cspp{plain_one}", "xyz{b64_unknown_prefix}"})
+            ctx2 = utils.Context(os.path.join(d, "y.bin"), "generic", out_root=d, flag_regex=r"X\{.*?\}", quiet=True)
+            ctx2.hunt("cspp{plain_one}", "t.txt", harvest=False)
+            self.assertEqual(ctx2.maybe, [])
+
 class FlagHunt(unittest.TestCase):
     def setUp(self):
         self.re, self.reb = utils.build_flag_regex()
