@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from common.secrets import STORE  # noqa: E402
 from common.utils import (add_common_args, binwalk_extract_cmd, context_from_args, extract_strings,  # noqa: E402
                           find_wordlist, hunt_dir, warn)
 
@@ -172,7 +173,8 @@ def scan(ctx):
             ctx.note("steghide extracted data with an EMPTY password -> steghide_emptypass.out")
             ctx.artifact(out, "steghide, empty password")
             ctx.hunt_path(out, "steghide_emptypass.out")
-        elif steghide_given_passwords(ctx, t):
+            ctx.add_child(out)
+        elif steghide_try(ctx, t, list(ctx.passwords) + STORE.passwords()):
             pass
         else:
             ctx.run("stegseek seed", ["stegseek", "--seed", "-sf", t], "stegseek_seed.txt")
@@ -185,8 +187,12 @@ def scan(ctx):
                     ctx.note("stegseek cracked the passphrase -> stegseek.out (see stegseek.txt)")
                     ctx.artifact(out, "stegseek")
                     ctx.hunt_path(out, "stegseek.out")
+                    ctx.add_child(out)
+                else:
+                    ctx.locked.append("steghide")
             else:
                 warn("No wordlist found for stegseek (use -w /path/rockyou.txt)")
+                ctx.locked.append("steghide")
 
     if k in AUDIO_EXT:
         spec = ctx.path("spectrogram.png")
@@ -200,16 +206,20 @@ def scan(ctx):
     return ctx.write_summary()
 
 
-def steghide_given_passwords(ctx, t):
-    """Try the passwords given with --password. True if one works."""
-    for i, pw in enumerate(p for p in ctx.passwords if p):
+MAX_STEGHIDE_TRIES = 150
+
+
+def steghide_try(ctx, t, passwords):
+    """Try passwords given with --password or found in the run. True if one works."""
+    for i, pw in enumerate(list(dict.fromkeys(p for p in passwords if p))[:MAX_STEGHIDE_TRIES]):
         out = ctx.path(f"steghide_password{i + 1}.out")
-        rc, _ = ctx.run(f"steghide (--password #{i + 1})",
-                        ["steghide", "extract", "-sf", t, "-p", pw, "-xf", out, "-f"], None)
+        rc, _ = ctx.run(f"steghide (password #{i + 1})",
+                        ["steghide", "extract", "-sf", t, "-p", pw, "-xf", out, "-f"], None, hunt=False)
         if rc == 0 and os.path.isfile(out):
-            ctx.note(f"steghide extracted data with the given password #{i + 1} -> {os.path.basename(out)}")
-            ctx.artifact(out, "steghide, given password")
+            ctx.note(f"steghide extracted data with the password '{pw}' -> {os.path.basename(out)}")
+            ctx.artifact(out, "steghide, known password")
             ctx.hunt_path(out, os.path.basename(out))
+            ctx.add_child(out)
             return True
     return False
 

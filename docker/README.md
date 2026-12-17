@@ -49,7 +49,7 @@ cp chall.tar /scratch/ && cd /scratch && tar xf chall.tar
 | Memory | Volatility 3 (+ pycryptodome, yara-python), pypykatz |
 | Network | tshark, capinfos, pcapfix, tcpflow, ngrep, scapy, pyshark |
 | Stego / media | pngcheck, zsteg, steghide, stegseek, sox, ffmpeg, ImageMagick |
-| Windows artefacts | Hayabusa (EVTX + Sigma), python-evtx, RegRipper (`rip`), regipy |
+| Windows artefacts | Hayabusa (EVTX + Sigma), Dissect (`dissect.eventlog`, `dissect.regf`), python-evtx, RegRipper (`rip`), regipy, pypykatz (`pypykatz registry`, `pypykatz lsa minidump`) |
 | Documents | oletools (`olevba`...), pdf-parser, pdfid, oledump |
 | Passwords | John the Ripper jumbo (+ all `*2john`), bkcrack, rockyou (`/usr/share/wordlists/rockyou.txt`) |
 | Malware | yara, capstone |

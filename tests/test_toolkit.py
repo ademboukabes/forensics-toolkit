@@ -18,10 +18,13 @@ sys.path.insert(0, os.path.join(ROOT, "automation-scripts"))
 sys.path.insert(0, ROOT)
 
 from archive import archive_scan  # noqa: E402
-from common import utils  # noqa: E402
+from common import cryptotry, keyfind, psdecode, utils  # noqa: E402
+from common.secrets import STORE, SecretStore  # noqa: E402
+from coredump import coredump_scan  # noqa: E402
 from memory import memory_scan  # noqa: E402
 from network import covert, ics, pcap_scan, pcapreader  # noqa: E402
 from steganography import stego_scan  # noqa: E402
+from windows import windows_scan  # noqa: E402
 
 import forensic  # noqa: E402
 
@@ -531,6 +534,422 @@ class EndToEnd(unittest.TestCase):
             self.assertIn(FLAG, {f["flag"] for f in data["flags"]})
             self.assertTrue(os.path.isfile(os.path.join(ctx.outdir, "trailing_data.bin")))
             self.assertTrue(os.path.isfile(os.path.join(ctx.outdir, "summary.md")))
+
+
+# ---------------------------------------------------------------------------
+# Secrets shared between files
+# ---------------------------------------------------------------------------
+
+
+class Secrets(unittest.TestCase):
+    def harvest(self, text):
+        s = SecretStore()
+        s.harvest(text, "t")
+        return s
+
+    def test_command_lines(self):
+        s = self.harvest("zip -r -P 'Tr1cky_P4ss!' a.zip x\n7z a -pS3venZip a.7z x\n"
+                         "steghide embed -cf a.jpg -ef b -p \"stego pass\"\n"
+                         "openssl enc -aes-256-cbc -pbkdf2 -k hunter22 -in f -out f.enc\n")
+        self.assertEqual(set(s.passwords()), {"Tr1cky_P4ss!", "S3venZip", "stego pass", "hunter22"})
+
+    def test_assignments_urls_protocols(self):
+        s = self.harvest("DB_PASSWORD=sup3rs3cret\nconst password = \"jsPassw0rd\";\n"
+                         "url = ftp://bob:b0bpw@10.0.0.1/x\nPASS ftpS3cret\na001 LOGIN alice al1cepw\n")
+        self.assertEqual(set(s.passwords()), {"sup3rs3cret", "jsPassw0rd", "b0bpw", "ftpS3cret", "al1cepw"})
+
+    def test_noise_is_rejected(self):
+        s = self.harvest("usage: tool --password PASSWORD\npassword: <password>\nping: 3ms\nTests passed: 49\n"
+                         "PWD=/home/bob\npassword = ${PASS}\nLogin successful for user admin\n")
+        self.assertEqual(s.passwords(), [])
+
+    def test_keys_ivs_keylog_pem_hashes(self):
+        pem = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
+        s = self.harvest("openssl enc -aes-128-cbc -K 00112233445566778899aabbccddeeff -iv 0102030405060708090a0b0c0d0e0f10\n"
+                         "AES_KEY = b\"0123456789abcdef\"\nCLIENT_RANDOM 00aa 11bb\n" + pem + "\n"
+                         "Administrator:500:aad3b435b51404eeaad3b435b51404ee:8846f7eaee8fb117ad06bdd830b7586c:::\n")
+        self.assertIn(bytes.fromhex("00112233445566778899aabbccddeeff"), s.values("key"))
+        self.assertIn(b"0123456789abcdef", s.values("key"))
+        self.assertEqual(s.values("iv"), [bytes(range(1, 17))])
+        self.assertEqual(s.values("keylog"), ["CLIENT_RANDOM 00aa 11bb"])
+        self.assertEqual(len(s.values("privkey")), 1)
+        self.assertEqual(s.values("hash"), ["Administrator:8846f7eaee8fb117ad06bdd830b7586c"])
+
+    def test_key_candidates_derive_from_passwords(self):
+        import hashlib
+        s = SecretStore()
+        s.add("password", "pw123", "t")
+        keys = dict((v, k) for k, v in s.key_candidates())
+        self.assertIn(hashlib.sha256(b"pw123").digest(), keys)
+        self.assertIn(hashlib.md5(b"pw123").digest(), keys)
+
+    def test_since_and_write(self):
+        s = SecretStore()
+        s.add("password", "first1", "a")
+        seq = s.seq
+        s.add("password", "second2", "b")
+        self.assertEqual(s.passwords(since=seq), ["second2"])
+        self.assertFalse(s.add("password", "first1", "c"))  # already known
+        with tempfile.TemporaryDirectory() as d:
+            paths = s.write(d)
+            with open(paths[0]) as fh:
+                self.assertIn("second2", fh.read())
+
+    def test_context_harvests_text_not_binary(self):
+        STORE.reset()
+        self.addCleanup(STORE.reset)
+        with tempfile.TemporaryDirectory() as d:
+            txt, binf = os.path.join(d, "run.sh"), os.path.join(d, "blob.bin")
+            with open(txt, "w") as fh:
+                fh.write("unzip -P Hidd3nPass x.zip\n")
+            with open(binf, "wb") as fh:
+                fh.write(bytes(range(256)) * 20 + b"password=NotFromBinary\x00" + bytes(range(256)) * 20)
+            ctx = utils.Context(txt, "generic", out_root=os.path.join(d, "r"), quiet=True)
+            ctx.hunt_path(txt)
+            ctx.hunt_path(binf)
+            self.assertEqual(STORE.passwords(), ["Hidd3nPass"])
+
+
+# ---------------------------------------------------------------------------
+# Ciphers tried with the secrets
+# ---------------------------------------------------------------------------
+
+
+class CryptoTry(unittest.TestCase):
+    def setUp(self):
+        self.re = utils.build_flag_regex()[1]
+
+    def test_rc4_vector(self):
+        self.assertEqual(cryptotry.rc4(b"Key", b"Plaintext").hex(), "bbf316e8d940af0ad3")
+
+    def test_rc4_and_xor_with_found_secrets(self):
+        msg = b"exfil: " + FLAG.encode() + b" end of message"
+        for ct, keys, label in ((cryptotry.rc4(b"S3cr3tK3y", msg), [("k", b"S3cr3tK3y")], "rc4"),
+                                (cryptotry.xor_repeat(msg, b"xorkey"), [("k", b"xorkey")], "xor")):
+            hits = cryptotry.try_decrypt(ct, keys, flag_re_bytes=self.re)
+            self.assertTrue(hits, label)
+            self.assertIn(FLAG.encode(), hits[0][1])
+            self.assertTrue(hits[0][0].startswith(label))
+
+    def test_keystream(self):
+        ks = os.urandom(200)
+        ct = cryptotry.xor_bytes(FLAG.encode() * 3, ks)
+        hits = cryptotry.try_decrypt(ct, keystreams=[("rc4 state", ks)], flag_re_bytes=self.re)
+        self.assertIn(FLAG.encode(), hits[0][1])
+
+    def test_wrong_key_finds_nothing(self):
+        ct = cryptotry.rc4(b"right", FLAG.encode() * 4)
+        self.assertEqual(cryptotry.try_decrypt(ct, [("k", b"wrong")], flag_re_bytes=self.re), [])
+
+    def test_judge_unwrap_looks_encrypted(self):
+        self.assertEqual(cryptotry.judge(zlib.compress(b"some readable text " * 10)), "zlib")
+        self.assertEqual(cryptotry.judge(b"PK\x03\x04rest"), "zip")
+        self.assertIsNone(cryptotry.judge(os.urandom(64)))
+        raw = os.urandom(48)
+        self.assertEqual(cryptotry.unwrap(base64.b64encode(raw)), raw)
+        self.assertEqual(cryptotry.unwrap(raw.hex().encode()), raw)
+        self.assertTrue(cryptotry.looks_encrypted(os.urandom(4096)))
+        self.assertTrue(cryptotry.looks_encrypted(os.urandom(48)))
+        self.assertFalse(cryptotry.looks_encrypted(b"hello world, plain text here " * 20))
+
+    @unittest.skipUnless(cryptotry.HAVE_CRYPTO, "pycryptodome not installed")
+    def test_aes_modes_and_openssl(self):
+        import hashlib
+        from Crypto.Cipher import AES
+        key, iv = os.urandom(32), os.urandom(16)
+        pt = b"report: " + FLAG.encode() + b" " * 9
+        pad = lambda d: d + bytes([16 - len(d) % 16]) * (16 - len(d) % 16)  # noqa: E731
+        cbc = iv + AES.new(key, AES.MODE_CBC, iv).encrypt(pad(pt))
+        ctr = AES.new(key, AES.MODE_CTR, nonce=iv[:8])
+        ctr_ct = iv[:8] + ctr.encrypt(pt)
+        gcm = AES.new(key, AES.MODE_GCM, nonce=iv[:12])
+        g_ct, tag = gcm.encrypt_and_digest(pt)
+        for ct in (cbc, ctr_ct, iv[:12] + g_ct + tag):
+            hits = cryptotry.try_decrypt(ct, [("k", key)], flag_re_bytes=self.re)
+            self.assertTrue(hits)
+            self.assertIn(FLAG.encode(), hits[0][1])
+        # openssl enc -aes-256-cbc -pbkdf2 -k pw
+        salt = os.urandom(8)
+        d = hashlib.pbkdf2_hmac("sha256", b"pw-2026", salt, 10000, 48)
+        enc = b"Salted__" + salt + AES.new(d[:32], AES.MODE_CBC, d[32:]).encrypt(pad(pt))
+        hits = cryptotry.try_decrypt(enc, passwords=["nope", "pw-2026"], flag_re_bytes=self.re)
+        self.assertIn(FLAG.encode(), hits[0][1])
+        self.assertIn("pbkdf2", hits[0][0])
+
+
+# ---------------------------------------------------------------------------
+# Keys in memory
+# ---------------------------------------------------------------------------
+
+
+def rc4_ksa(key):
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+    return s
+
+
+def rc4_after(key, n):
+    """RC4 state (S, i, j) after n keystream bytes."""
+    s, i, j = rc4_ksa(key), 0, 0
+    for _ in range(n):
+        i = (i + 1) & 0xFF
+        j = (j + s[i]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+    return s, i, j
+
+
+class KeyFind(unittest.TestCase):
+    def test_fips197_expansion(self):
+        self.assertEqual(keyfind.expand_key(bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c"))[-16:].hex(),
+                         "d014f9a8c9ee2589e13f0cc8b6630ca6")
+        k256 = bytes.fromhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+        self.assertEqual(keyfind.expand_key(k256)[-16:].hex(), "fe4890d1e6188d0b046df344706c631e")
+
+    def test_aes_schedules_both_layouts(self):
+        k1, k2 = os.urandom(16), os.urandom(32)
+        blob = bytearray(os.urandom(200_000))
+        blob[50_000:60_000] = bytes(10_000)
+        blob[1003:1003 + 176] = keyfind.expand_key(k1)
+        blob[100_016:100_016 + 240] = keyfind._swap_words(keyfind.expand_key(k2))
+        found = {(o, k, lay) for o, k, lay in keyfind.find_aes_keys(bytes(blob))}
+        self.assertEqual(found, {(1003, k1, "bytes"), (100_016, k2, "uint32 words")})
+        self.assertEqual(keyfind.find_aes_keys(os.urandom(100_000) + bytes(50_000)), [])
+
+    def test_rc4_states_and_rewind(self):
+        key, msg = b"K3y!", FLAG.encode() * 3
+        s, i, j = rc4_after(key, len(msg))
+        blob = bytearray(os.urandom(100_000))
+        blob[5_000:5_008] = struct.pack("<II", i, j)
+        blob[5_008:5_008 + 1024] = struct.pack("<256I", *s)  # OpenSSL RC4_KEY {x, y, data[256]}
+        blob[40_000:40_256] = bytes(s)
+        blob[40_256:40_258] = bytes([i, j])
+        found = keyfind.find_rc4_states(bytes(blob))
+        self.assertEqual([(o, st) for o, _s, st, _ij in found], [(5_008, 4), (40_000, 1)])
+        for _o, st_s, _st, ijs in found:
+            self.assertIn((i, j), ijs)
+            starts = dict(keyfind.rc4_rewind(st_s, i, j, 10_000))
+            self.assertEqual(starts[len(msg)], rc4_ksa(key))
+
+    def test_streams_and_regions(self):
+        z = zlib.compress(b"compressed secret " * 20)
+        blob = os.urandom(300) + z + bytes(500)
+        found = keyfind.find_streams(blob)
+        self.assertIn((300, "zlib", b"compressed secret " * 20), found)
+        regions = keyfind.random_regions(bytes(256) + os.urandom(256) + bytes(256))
+        self.assertEqual(regions, [(256, 256)])
+
+
+def elf_core(segments, name=b"victim", args=b"./victim --run"):
+    """Minimal ELF64 core: PT_NOTE (NT_PRPSINFO) + one PT_LOAD per segment."""
+    ph_n = 1 + len(segments)
+    prps = bytearray(136)
+    prps[40:40 + len(name)] = name
+    prps[56:56 + len(args)] = args
+    note = struct.pack("<III", 5, len(prps), 3) + b"CORE\x00\x00\x00\x00" + bytes(prps)
+    off = 64 + 56 * ph_n
+    eh = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 4, 183, 1, 0, 64, 0, 0, 64, 56,
+                                                         ph_n, 0, 0, 0)
+    phs = struct.pack("<IIQQQQQQ", 4, 0, off, 0, 0, len(note), 0, 4)
+    data_off = off + len(note)
+    body = b""
+    for vaddr, seg in segments:
+        phs += struct.pack("<IIQQQQQQ", 1, 6, data_off + len(body), vaddr, 0, len(seg), len(seg), 4096)
+        body += seg
+    return eh + phs + note + body
+
+
+class CoreDump(unittest.TestCase):
+    def test_parse(self):
+        core = elf_core([(0x400000, b"A" * 64), (0x7fff0000, b"B" * 32)])
+        self.assertTrue(coredump_scan.is_elf_core(core[:64]))
+        info = coredump_scan.parse_elf_core(core)
+        self.assertEqual([(v, n) for _o, v, n, _f in info["segments"]], [(0x400000, 64), (0x7fff0000, 32)])
+        lines = coredump_scan.describe_core(info)
+        self.assertIn("Process: victim (pid 0)", lines)
+        self.assertIn("Command line: ./victim --run", lines)
+
+    def test_rc4_state_after_encryption_decrypts_the_dump(self):
+        STORE.reset()
+        self.addCleanup(STORE.reset)
+        key = os.urandom(16)
+        msg = b"C2 config: " + FLAG.encode() + b" sleep=60\n"
+        ks = cryptotry.rc4(key, bytes(len(msg)))
+        s, i, j = rc4_after(key, len(msg))
+        heap = bytearray(os.urandom(64) + bytes(4096))
+        heap[256:256 + len(msg)] = cryptotry.xor_bytes(msg, ks)
+        heap[1024:1032] = struct.pack("<II", i, j)
+        heap[1032:1032 + 1024] = struct.pack("<256I", *s)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "app.core")
+            with open(p, "wb") as fh:
+                fh.write(elf_core([(0x555500000000, bytes(heap))]))
+            ctx = utils.Context(p, "coredump", out_root=os.path.join(d, "r"), quiet=True, timeout=30)
+            data = coredump_scan.scan(ctx)
+            self.assertIn(FLAG, {f["flag"] for f in data["flags"]})
+            self.assertTrue(os.path.isfile(os.path.join(ctx.outdir, "crypto_keys.txt")))
+
+
+class PowerShell(unittest.TestCase):
+    def test_encoded_command_variants(self):
+        enc = base64.b64encode(f"Write-Output '{FLAG}'".encode("utf-16le")).decode()
+        for switch in ("-e", "-ec", "-enc", "-EncodedCommand", "/enc"):
+            found = psdecode.decode(f"powershell.exe -NoP -W Hidden {switch} {enc}")
+            self.assertEqual(found, [("-EncodedCommand", f"Write-Output '{FLAG}'")], switch)
+
+    def test_nested_compressed_layers(self):
+        inner = base64.b64encode(zlib.compress(f"$f='{FLAG}'".encode())[2:-4]).decode()
+        stage = f"IEX(New-Object IO.Compression.DeflateStream([IO.MemoryStream][Convert]::FromBase64String('{inner}'),0))"
+        outer = base64.b64encode(stage.encode("utf-16le")).decode()
+        texts = [t for _k, t in psdecode.decode(f"powershell -enc {outer}")]
+        self.assertIn(f"$f='{FLAG}'", texts)
+
+    def test_hunter_reads_base64_utf16(self):
+        r, _ = utils.build_flag_regex()
+        enc = base64.b64encode(f"echo {FLAG}".encode("utf-16le")).decode()
+        self.assertIn((FLAG, "base64>utf16"), {(f["flag"], f["encoding"]) for f in utils.hunt_text(enc, r, "t")})
+
+
+# ---------------------------------------------------------------------------
+# Windows artefacts
+# ---------------------------------------------------------------------------
+
+# the generators live in docker/selftest in the repo, in selftest/ in the image
+for _d in (os.path.join(ROOT, "docker", "selftest"), os.path.join(ROOT, "selftest")):
+    if os.path.isfile(os.path.join(_d, "gen_windows.py")):
+        sys.path.insert(0, _d)
+import gen_windows  # noqa: E402
+
+
+def have(module):
+    try:
+        __import__(module)
+        return True
+    except ImportError:
+        return False
+
+
+class Windows(unittest.TestCase):
+    def test_kinds(self):
+        self.assertEqual(windows_scan.kind(b"ElfFile\x00" + bytes(24)), "evtx")
+        self.assertEqual(windows_scan.kind(b"regf" + bytes(28)), "hive")
+        self.assertEqual(windows_scan.kind(b"\x1e\x00\x00\x00SCCA" + bytes(24)), "prefetch")
+        self.assertEqual(windows_scan.kind(b"MAM\x04" + bytes(28)), "prefetch")
+        self.assertEqual(windows_scan.kind(windows_scan.LNK_MAGIC + bytes(12)), "lnk")
+        self.assertIsNone(windows_scan.kind(b"MZ" + bytes(30)))
+
+    def test_prefetch_v30(self):
+        pf = bytearray(0x200)
+        struct.pack_into("<I", pf, 0, 30)
+        pf[4:8] = b"SCCA"
+        exe = "EVIL.EXE".encode("utf-16le")
+        pf[16:16 + len(exe)] = exe
+        names = "\\VOLUME{x}\\TEMP\\EVIL.EXE\x00\\VOLUME{x}\\WINDOWS\\NTDLL.DLL\x00".encode("utf-16le")
+        struct.pack_into("<II", pf, 0x64, 0x100, len(names))
+        pf[0x100:0x100 + len(names)] = names
+        ft = gen_windows.filetime(gen_windows.datetime(2026, 3, 14, 9, 0, tzinfo=gen_windows.timezone.utc))
+        struct.pack_into("<Q", pf, 0x80, ft)
+        struct.pack_into("<I", pf, 0xD0, 3)
+        info = windows_scan.parse_prefetch(bytes(pf))
+        self.assertEqual((info["exe"], info["runs"]), ("EVIL.EXE", 3))
+        self.assertEqual(windows_scan.iso(info["last_runs"][0]), "2026-03-14 09:00:00")
+        self.assertIn("\\VOLUME{x}\\TEMP\\EVIL.EXE", info["files"])
+
+    def test_lnk(self):
+        target = b"C:\\Users\\bob\\Downloads\\invoice.pdf.exe\x00"
+        linkinfo = struct.pack("<IIIIIII", 28 + len(target) + 1, 28, 1, 0, 28, 0, 28 + len(target)) + target + b"\x00"
+        args = "-k secret".encode("utf-16le")
+        lnk = bytearray(windows_scan.LNK_MAGIC + bytes(0x4C - 20))
+        struct.pack_into("<I", lnk, 0x14, 0x02 | 0x20 | 0x80)
+        data = bytes(lnk) + linkinfo + struct.pack("<H", len(args) // 2) + args
+        info = windows_scan.parse_lnk(data)
+        self.assertEqual(info["target"], "C:\\Users\\bob\\Downloads\\invoice.pdf.exe")
+        self.assertEqual(info["arguments"], "-k secret")
+
+    def test_hive_type(self):
+        self.assertEqual(windows_scan.hive_type("x", ["Select", "ControlSet001", "Setup"], ""), "SYSTEM")
+        self.assertEqual(windows_scan.hive_type("x", ["SAM"], ""), "SAM")
+        self.assertEqual(windows_scan.hive_type("x", ["Software", "Environment", "Console"], ""), "NTUSER")
+        self.assertEqual(windows_scan.hive_type("x", [], "\\??\\C:\\Windows\\System32\\config\\SOFTWARE"), "SOFTWARE")
+
+    @unittest.skipUnless(have("dissect.eventlog") or have("Evtx"), "no EVTX parser installed")
+    def test_generated_case_end_to_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen_windows.main(d)
+            case = os.path.join(d, "win_case")
+            files = [os.path.join(case, f) for f in sorted(os.listdir(case))]
+            ctx = utils.Context(case, "windows", out_root=os.path.join(d, "r"), quiet=True, timeout=60)
+            data = windows_scan.scan(ctx, files)
+            flags = {f["flag"] for f in data["flags"]}
+            self.assertIn("flag{evtx_scriptblock_reassembled}", flags)
+            self.assertIn("flag{encoded_powershell_in_4688}", flags)
+
+
+# ---------------------------------------------------------------------------
+# Final pass: secrets of the run reused on what stayed locked
+# ---------------------------------------------------------------------------
+
+
+class FinalPass(unittest.TestCase):
+    def setUp(self):
+        STORE.reset()
+        forensic._pending.clear()
+        forensic._blob_ids.clear()
+        self.addCleanup(STORE.reset)
+
+    def args(self, out):
+        import argparse
+        ap = argparse.ArgumentParser()
+        utils.add_common_args(ap)
+        a = ap.parse_args(["-o", out, "-q"])
+        a.module, a.streams, a.vol = "auto", 10, None
+        return a
+
+    def test_detect_new_types(self):
+        with tempfile.TemporaryDirectory() as d:
+            def w(name, data):
+                p = os.path.join(d, name)
+                with open(p, "wb") as fh:
+                    fh.write(data)
+                return p
+            self.assertEqual(forensic.detect(w("c", elf_core([(0, b"x" * 64)]))), "coredump")
+            self.assertEqual(forensic.detect(w("m", b"MDMP" + bytes(60))), "coredump")
+            self.assertEqual(forensic.detect(w("e", b"ElfFile\x00" + bytes(60))), "windows")
+            self.assertEqual(forensic.detect(w("h", b"regf" + bytes(60))), "windows")
+
+    def test_encrypted_file_opened_by_a_key_seen_elsewhere(self):
+        with tempfile.TemporaryDirectory() as d:
+            blob = os.path.join(d, "secret.bin")
+            with open(blob, "wb") as fh:
+                fh.write(cryptotry.rc4(b"Rc4P4ssw0rd", b"loot: " + FLAG.encode() + b" " + os.urandom(64).hex().encode()))
+            forensic.note_blobs([blob], 0)
+            self.assertEqual([p.what for p in forensic._pending], ["blob"])
+            STORE.harvest("openssl rc4 -k Rc4P4ssw0rd -in loot -out secret.bin", "notes")
+            forensic.final_pass(self.args(os.path.join(d, "out")))
+            summaries = []
+            for root, _dirs, files in os.walk(os.path.join(d, "out")):
+                summaries += [os.path.join(root, f) for f in files if f == "summary.json"]
+            text = "".join(open(p).read() for p in summaries)
+            self.assertIn(FLAG, text)
+            self.assertTrue(forensic._pending[0].done)
+
+    @unittest.skipUnless(utils.which("7z") and utils.which("zip"), "7z / zip not installed")
+    def test_locked_archive_retried(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "loot.txt")
+            with open(src, "w") as fh:
+                fh.write(FLAG)
+            z = os.path.join(d, "a.zip")
+            subprocess.run(["zip", "-q", "-j", "-P", "N0tInAnyList!", z, src], check=True)
+            a = self.args(os.path.join(d, "out"))
+            forensic.run_one(z, a)
+            self.assertEqual([p.what for p in forensic._pending], ["archive"])
+            STORE.harvest("zip -P 'N0tInAnyList!' a.zip loot.txt", "script")
+            forensic.final_pass(a)
+            self.assertTrue(forensic._pending[0].done)
 
 
 if __name__ == "__main__":

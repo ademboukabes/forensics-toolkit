@@ -14,6 +14,8 @@ import threading
 import time
 from datetime import datetime
 
+from common.secrets import STORE
+
 DEFAULT_PREFIXES = ["flag", "ctf", "shellmates", "htb", "thm", "picoctf", "ductf", "csawctf"]
 
 # ---------------------------------------------------------------------------
@@ -180,6 +182,9 @@ def _decode_candidates(text):
         seen.add(raw)
         if _printable_ratio(raw) > 0.85:
             return (kind, raw.decode("latin-1"))
+        # UTF-16LE text (Windows: powershell -enc, registry, .NET strings)
+        if len(raw) >= 8 and raw[1::2].count(0) >= len(raw) // 2 * 0.9 and _printable_ratio(raw[::2]) > 0.85:
+            return (f"{kind}>utf16", raw.decode("utf-16le", errors="replace"))
         if xor_ok and XOR_BLOB_MIN <= len(raw) <= XOR_BLOB_MAX and xor_budget[0] >= len(raw):
             xor_budget[0] -= len(raw)
             for key, out in _xor_printable_keys(raw):
@@ -351,7 +356,10 @@ class Context:
         self.jobs = max(1, jobs)
         self.quiet = quiet
         self.passwords = list(passwords or [])
+        for p in self.passwords:
+            STORE.add("password", p, "command line (--password)", 5)
         self.children = []  # extracted/carved files to send to their own module
+        self.locked = []    # what stayed closed for lack of a secret: archive, steghide, tls
         self.flags = []
         self.notes = []
         self.artifacts = []
@@ -394,8 +402,10 @@ class Context:
         with self._lock:
             self.children.append(path)
 
-    def hunt(self, text, source):
+    def hunt(self, text, source, harvest=True):
         self.add_flags(hunt_text(text, self.flag_re, source, needles=self.xor_needles))
+        if harvest:
+            STORE.harvest(text, f"{os.path.basename(self.target)}: {source}")
 
     def hunt_bytes(self, data, source, xor_max=64 * 1024):
         """Hunt in raw bytes: as text (encodings, known-prefix XOR) and, when the
@@ -416,7 +426,9 @@ class Context:
         try:
             if os.path.getsize(path) <= decode_max:
                 with open(path, "rb") as fh:
-                    self.hunt(fh.read().decode("latin-1"), source)
+                    data = fh.read()
+                # secrets are read from text files; binaries go through `strings` first
+                self.hunt(data.decode("latin-1"), source, harvest=_printable_ratio_fast(data[:4096]) > 0.9)
         except OSError:
             pass
 

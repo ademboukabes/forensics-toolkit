@@ -30,7 +30,8 @@ stegseek|stego|stegseek --version
 sox|stego|sox --version
 ffmpeg|stego|ffmpeg -version
 convert|stego|convert -version
-hayabusa|windows|hayabusa help
+hayabusa|windows|test -d /opt/hayabusa/rules && hayabusa help
+dissect.eventlog|windows|python3 -c "import dissect.eventlog.evtx, dissect.regf, dissect.util.compression"
 evtx_dump|windows|evtx_dump --help
 rip|windows|rip -h
 regipy|windows|regipy-parse-header --help
@@ -39,6 +40,7 @@ pdf-parser|documents|pdf-parser --version
 pdfid|documents|pdfid --version
 oledump|documents|oledump --version
 yara|malware|yara -v
+pycryptodome|crypto|python3 -c "import Crypto.Cipher.AES"
 john|passwords|john --list=build-info
 zip2john|passwords|test -x /opt/john/run/zip2john
 bkcrack|passwords|bkcrack --help

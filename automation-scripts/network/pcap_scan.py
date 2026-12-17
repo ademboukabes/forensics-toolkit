@@ -23,6 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from common.secrets import STORE  # noqa: E402
 from common.utils import (add_common_args, context_from_args, hunt_dir,  # noqa: E402
                           safe_name, warn, which)
 from network import covert, ics  # noqa: E402
@@ -47,7 +48,54 @@ HID_KEYS.update({58 + i: (f"[F{i + 1}]", f"[F{i + 1}]") for i in range(12)})
 
 def tshark(ctx, label, args, outfile, **kw):
     decode_as = getattr(ctx, "decode_as", [])
-    return ctx.run(label, ["tshark", "-n", "-r", ctx.target, *decode_as, *args], outfile, **kw)
+    tls = getattr(ctx, "tls_opts", [])
+    return ctx.run(label, ["tshark", "-n", "-r", ctx.target, *decode_as, *tls, *args], outfile, **kw)
+
+
+def tls_setup(ctx):
+    """Give tshark the TLS secrets found so far in the run (key log lines,
+    RSA private keys). True when there is at least one."""
+    kdir = os.path.join(ctx.outdir, "tls_keys")
+    keylog = STORE.keylog_file(kdir)
+    pems = STORE.privkey_files(kdir)
+    opts = []
+    if keylog:
+        opts += ["-o", f"tls.keylog_file:{keylog}"]
+    for pem in pems:
+        opts += ["-o", f'uat:rsa_keys:"{pem}",""']
+    ctx.tls_opts = opts
+    return bool(opts)
+
+
+def follow_tls(ctx, max_streams=50):
+    """Decrypted TLS streams (needs tls_setup)."""
+    _, out = tshark(ctx, "tls stream ids", ["-Y", "tls.app_data", "-T", "fields", "-e", "tcp.stream"],
+                    None, hunt=False)
+    ids = sorted({int(x) for x in out.split() if x.isdigit()})[:max_streams]
+    for i in range(0, len(ids), FOLLOW_BATCH):
+        batch = ids[i:i + FOLLOW_BATCH]
+        args = ["-q"]
+        for sid in batch:
+            args += ["-z", f"follow,tls,ascii,{sid}"]
+        tshark(ctx, f"follow tls {batch[0]}-{batch[-1]}", args,
+               f"streams/tls_{batch[0]:05d}-{batch[-1]:05d}.txt")
+    if ids:
+        ctx.note(f"{len(ids)} TLS stream(s) decrypted -> streams/tls_*.txt")
+
+
+def tls_retry(ctx):
+    """Second pass on a TLS capture once keys were found elsewhere in the run."""
+    if not tls_setup(ctx):
+        return False
+    repair(ctx)
+    ctx.note("TLS secrets found elsewhere in the run: decrypting the capture")
+    overview(ctx)
+    application_layer(ctx)
+    credentials(ctx)
+    export_objects(ctx)
+    follow_tls(ctx)
+    ctx.write_summary()
+    return True
 
 
 def fields(ctx, label, display_filter, field_list, outfile):
@@ -139,6 +187,7 @@ def credentials(ctx):
                 pass
     for cred in sorted(decoded):
         ctx.note(f"HTTP Basic credentials: {cred}")
+        STORE.harvest(f"HTTP Basic credentials: {cred}", f"{os.path.basename(ctx.target)}: http_auth.tsv")
     fields(ctx, "ntlm", "ntlmssp.messagetype == 0x00000003",
            ["ntlmssp.auth.domain", "ntlmssp.auth.username", "ntlmssp.auth.hostname"], "ntlm_auth.tsv")
     fields(ctx, "kerberos", "kerberos.CNameString",
@@ -315,7 +364,15 @@ def scan(ctx, max_streams=200):
         ctx.decode_as = ics.decode_as_args(rules)
         ctx.note("Protocol on a non-standard port, decoded as: "
                  + ", ".join(f"{t.upper()} {port} -> {proto}" for t, port, proto in rules))
+    keys = tls_setup(ctx)
     protos = overview(ctx)
+    if "tls" in protos:
+        if keys:
+            ctx.note("TLS traffic: decrypting with the key log / private keys found in the run")
+        else:
+            ctx.note("TLS traffic and no key yet: a key log (SSLKEYLOGFILE) or RSA key found later "
+                     "in this run is used automatically")
+            ctx.locked.append("tls")
     if protos & {"mbtcp", "modbus"}:
         ics.modbus(ctx, tshark)
     ics.verbose_dumps(ctx, tshark, protos)
@@ -323,6 +380,8 @@ def scan(ctx, max_streams=200):
     credentials(ctx)
     export_objects(ctx)
     follow_streams(ctx, max_streams)
+    if keys and "tls" in protos:
+        follow_tls(ctx)
     icmp_payloads(ctx, protos)
     usb_keyboard(ctx, protos)
     ctx.hunt_path(ctx.target, "raw pcap")

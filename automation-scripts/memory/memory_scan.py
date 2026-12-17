@@ -6,22 +6,29 @@
 - Highlights suspicious processes, decodes `powershell -enc` payloads.
 - Dumps interesting user files found by filescan (Desktop, Documents, ...).
 - Streams the raw dump for flags in ASCII and UTF-16LE.
+- Searches AES key schedules (and RC4 states on dumps up to 1 GB): the keys
+  are listed and reused on the encrypted files of the run.
 """
 
 import argparse
-import base64
-import binascii
 import importlib.util
 import os
 import re
 import shutil
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from common import keyfind, psdecode  # noqa: E402
+from common.secrets import STORE  # noqa: E402
 from common.utils import (add_common_args, context_from_args, hunt_dir,  # noqa: E402
                           warn, which)
+
+KEY_SEARCH_BUDGET = 150         # seconds
+RC4_SEARCH_MAX = 1024 ** 3      # RC4 state search only on dumps up to this size
+MAX_KEYS_LISTED = 60
 
 # Each entry: list of candidate plugin names (first one available is used),
 # to support renames between Volatility 3 releases.
@@ -64,7 +71,6 @@ INTERESTING_FILE = re.compile(
     r"|ConsoleHost_history\.txt$|\\[^\\]*flag[^\\]*$",
     re.IGNORECASE)
 
-PS_ENC = re.compile(r"-e(?:c|nc|ncodedcommand)?\s+([A-Za-z0-9+/=]{20,})", re.IGNORECASE)
 
 
 def vol_command(explicit=None):
@@ -148,13 +154,8 @@ def decode_powershell(ctx):
     decoded = []
     for f in sources:
         with open(os.path.join(ctx.outdir, f), encoding="utf-8", errors="replace") as fh:
-            for m in PS_ENC.finditer(fh.read()):
-                try:
-                    raw = base64.b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4))
-                    txt = raw.decode("utf-16le", errors="replace")
-                except (binascii.Error, ValueError):
-                    continue
-                decoded.append(f"# from {f}\n{txt}\n")
+            for kind, txt in psdecode.decode(fh.read()):
+                decoded.append(f"# {kind} from {f}\n{txt}\n")
     if decoded:
         out = ctx.path("powershell_decoded.txt")
         with open(out, "w", encoding="utf-8") as fh:
@@ -196,12 +197,40 @@ def dump_interesting_files(ctx, vol, max_files=40):
     hunt_dir(ctx, dump_dir, "dumpfiles")
 
 
+def crypto_keys(ctx):
+    """AES key schedules / RC4 states anywhere in the dump."""
+    size = os.path.getsize(ctx.target)
+    deadline = time.time() + KEY_SEARCH_BUDGET
+    aes, rc4 = {}, []
+    for off, chunk in keyfind.iter_chunks(ctx.target):
+        for o, key, layout in keyfind.find_aes_keys(chunk, base=off, deadline=deadline):
+            aes.setdefault(key, []).append(f"0x{o:x} ({layout})")
+        if size <= RC4_SEARCH_MAX:
+            rc4 += keyfind.find_rc4_states(chunk, base=off, deadline=deadline)
+        if time.time() > deadline:
+            warn(f"key search stopped after {KEY_SEARCH_BUDGET}s at offset 0x{off:x}")
+            break
+    if not aes and not rc4:
+        return
+    lines = []
+    for key, places in aes.items():
+        lines.append(f"AES-{len(key) * 8} {key.hex()}  at " + ", ".join(sorted(set(places))[:5]))
+        STORE.add("key", key, f"{os.path.basename(ctx.target)} AES schedule @{places[0]}", 2)
+    for o, st, stride, ijs in rc4:
+        lines.append(f"RC4 state ({'uint8' if stride == 1 else 'uint32'}) at 0x{o:x}, S starts {bytes(st[:8]).hex()}")
+    with open(ctx.path("crypto_keys.txt"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    ctx.note(f"{len(aes)} AES key(s), {len(rc4)} RC4 state(s) in memory -> crypto_keys.txt "
+             "(tried on the encrypted files of the run)")
+
+
 def scan(ctx, vol_cmd=None):
     vol = vol_command(vol_cmd)
     if not which(vol[0]) and not os.path.isfile(vol[0]):
         warn("Volatility 3 not found (pip install volatility3, or --vol): only the raw flag hunt will run")
         ctx.tools["volatility"] = f"missing ({vol[0]})"
         ctx.hunt_path(ctx.target, "raw dump")
+        crypto_keys(ctx)
         return ctx.write_summary()
     os_name = detect_os(ctx, vol)
     if not os_name:
@@ -226,6 +255,7 @@ def scan(ctx, vol_cmd=None):
 
     ctx.note("Raw dump flag hunt (ASCII + UTF-16LE)...")
     ctx.hunt_path(ctx.target, "raw dump")
+    crypto_keys(ctx)
     return ctx.write_summary()
 
 
