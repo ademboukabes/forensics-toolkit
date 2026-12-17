@@ -560,7 +560,8 @@ class Secrets(unittest.TestCase):
 
     def test_noise_is_rejected(self):
         s = self.harvest("usage: tool --password PASSWORD\npassword: <password>\nping: 3ms\nTests passed: 49\n"
-                         "PWD=/home/bob\npassword = ${PASS}\nLogin successful for user admin\n")
+                         "PWD=/home/bob\npassword = ${PASS}\nLogin successful for user admin\n"
+                         "cmd = ['7z', 'x', f'-p{password}', path]\n7z x -p(passwords) a.7z\n")
         self.assertEqual(s.passwords(), [])
 
     def test_keys_ivs_keylog_pem_hashes(self):

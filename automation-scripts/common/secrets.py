@@ -91,7 +91,8 @@ def _clean_password(v):
         return None
     if _PLACEHOLDER.match(v) or len(set(v)) == 1 or "\\x00" in v:
         return None
-    if v.endswith(("...", ":")) or v.startswith(("-", "/", "~/", "./", "http")) or any(c < " " for c in v):
+    if v.endswith(("...", ":")) or v.startswith(("-", "/", "~/", "./", "http", "(", "[", "{", "$", "%")) \
+            or any(c < " " for c in v):
         return None
     return v
 
