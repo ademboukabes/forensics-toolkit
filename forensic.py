@@ -350,6 +350,9 @@ def main():
 
     for target in args.targets:
         paths = list(expand([target], args.out))
+        if not paths and os.path.isdir(target):
+            warn(f"no file to analyse in {target}: put the challenge files there first")
+            continue
         if args.detect:
             for path in paths:
                 print(f"{detect(path):8} {path}")
