@@ -41,6 +41,8 @@ ftk selftest      # generated challenges: every flag must be found
 **During the CTF:**
 
 ```bash
+ftk prefix shellmates                 # once: the event's flag prefix
+ftk chall                             # pick the downloaded files -> ~/ctf/<name>/, analysed there
 cd ~/ctf/chall3
 ftk analyse capture.pcapng -p myctf   # auto triage + flag hunt, report in ./ftk-reports/
 ftk shell                             # Linux shell with every tool, in this folder
@@ -80,6 +82,8 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 | :--- | :--- |
 | `ftk build` | build the image (`ftk build --no-cache` for a full rebuild) |
 | `ftk shell [dir]` | interactive Linux shell, current folder (or `dir`) mounted on `/work` |
+| `ftk chall [files...] [options]` | lists your latest downloads, you pick the challenge files by number; they are copied to a new `~/ctf/<name>` folder and analysed there (`--move` to move them, `-n name` to skip the question) |
+| `ftk prefix <prefix>` | default flag prefix for the event (`ftk prefix shellmates`), used when no `-p` is given; `ftk prefix --clear` to remove |
 | `ftk analyse <files...> [options]` | run the toolkit, same options as below, reports in `./ftk-reports` |
 | `ftk run <cmd...>` | run one command in the container; piped input works (`cat x \| ftk run base64 -d`) |
 | `ftk doctor` | check all 46 tools and the Docker RAM |
