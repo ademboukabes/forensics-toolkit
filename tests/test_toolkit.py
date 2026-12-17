@@ -5,6 +5,8 @@ Run: python -m unittest discover -s tests -v
 
 import base64
 import codecs
+import contextlib
+import io
 import json
 import os
 import re
@@ -19,7 +21,7 @@ sys.path.insert(0, os.path.join(ROOT, "automation-scripts"))
 sys.path.insert(0, ROOT)
 
 from archive import archive_scan  # noqa: E402
-from common import cryptotry, htmlreport, keyfind, psdecode, utils  # noqa: E402
+from common import cryptotry, encodings, htmlreport, keyfind, psdecode, utils  # noqa: E402
 from common.secrets import STORE, SecretStore  # noqa: E402
 from coredump import coredump_scan  # noqa: E402
 from memory import memory_scan  # noqa: E402
@@ -72,6 +74,123 @@ class GenericFlags(unittest.TestCase):
             ctx2 = utils.Context(os.path.join(d, "y.bin"), "generic", out_root=d, flag_regex=r"X\{.*?\}", quiet=True)
             ctx2.hunt("cspp{plain_one}", "t.txt", harvest=False)
             self.assertEqual(ctx2.maybe, [])
+
+class Encodings(unittest.TestCase):
+    """A known prefix found under every common encoding, without noise."""
+
+    FLAG = "shellmates{y0u_f0und_m3_h3r3}"
+
+    def setUp(self):
+        self.rx, self.rxb = utils.build_flag_regex(["shellmates"])
+        self.nd = utils.xor_needles(["shellmates"])
+
+    def found(self, text):
+        return {f["encoding"] for f in utils.hunt_text("noise " + text + " end\n", self.rx, "t", needles=self.nd)
+                if f["flag"].lower() == self.FLAG}
+
+    @staticmethod
+    def xor(data, key):
+        return bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+
+    def test_numeric_and_escaped(self):
+        fb = self.FLAG.encode()
+        cases = {
+            "hex": [" ".join(f"{b:02x}" for b in fb), "".join(f"\\x{b:02x}" for b in fb),
+                    ",".join(f"0x{b:02x}" for b in fb)],
+            "decimal": [" ".join(str(b) for b in fb)],
+            "octal": [" ".join(f"{b:o}" for b in fb)],
+            "binary": [" ".join(f"{b:08b}" for b in fb), "".join(f"{b:08b}" for b in fb),
+                       " ".join(f"{b:07b}" for b in fb)],
+            "url": ["".join(f"%{b:02x}" for b in fb)],
+            "html": ["".join(f"&#{b};" for b in fb)],
+        }
+        for enc, texts in cases.items():
+            for t in texts:
+                self.assertIn(enc, self.found(t), t[:40])
+
+    def test_base_n_and_compression(self):
+        fb = self.FLAG.encode()
+        self.assertIn("ascii85", self.found(base64.a85encode(fb).decode()))
+        self.assertIn("ascii85", self.found("<~" + base64.a85encode(fb).decode() + "~>"))
+        self.assertIn("base85", self.found(base64.b85encode(fb).decode()))
+        self.assertIn("base64>zlib", self.found(base64.b64encode(zlib.compress(fb)).decode()))
+        self.assertIn("reversed>base64", self.found(base64.b64encode(fb).decode()[::-1]))
+        n, b58 = int.from_bytes(fb, "big"), ""
+        while n:
+            n, r = divmod(n, 58)
+            b58 = encodings._B58[r] + b58
+        self.assertIn("base58", self.found(b58))
+
+    def test_letter_substitutions(self):
+        f = self.FLAG
+        caesar = "".join(chr((ord(c) - 97 + 5) % 26 + 97) if c.islower() else c for c in f)
+        self.assertIn("caesar(shift 5)", self.found(caesar))
+        atbash = "".join(chr(219 - ord(c)) if c.islower() else c for c in f)
+        self.assertIn("atbash", self.found(atbash))
+        rot47 = "".join(chr(33 + (ord(c) - 33 + 47) % 94) for c in f)
+        self.assertIn("rot47", self.found(rot47))
+
+    def test_split_and_unicode(self):
+        f = self.FLAG
+        self.assertIn("split characters", self.found(" ".join(f)))
+        self.assertIn("split characters", self.found("\r\n".join(f)))
+        full = "".join(chr(ord(c) + 0xFEE0) for c in f).encode("utf-8").decode("latin-1")
+        self.assertIn("unicode", self.found(full))
+        self.assertIn("utf-16", self.found(f.encode("utf-16be").decode("latin-1")))
+        tags = "".join(chr(0xE0000 + ord(c)) for c in f).encode("utf-8").decode("latin-1")
+        self.assertIn("unicode tags", self.found(tags))
+        zw = "".join(f"{b:08b}" for b in f.encode()).replace("0", "\u200b").replace("1", "\u200c")
+        self.assertIn("zero-width binary", self.found(zw.encode("utf-8").decode("latin-1")))
+
+    def test_morse_text(self):
+        inv = {v: k for k, v in encodings.MORSE.items()}
+        self.assertIn("morse", self.found(" ".join(inv[c] for c in self.FLAG.upper())))
+        words = ["SHELLMATES{Y0U", "F0UND", "M3", "H3R3}"]
+        self.assertIn("morse", self.found(" / ".join(" ".join(inv[c] for c in w) for w in words)))
+
+    def test_repeating_key_xor(self):
+        fb = self.FLAG.encode()
+        for key in (b"k3y", b"Xk9!q", b"supersecret"):
+            enc = self.xor(fb, key)
+            found = self.found(enc.decode("latin-1"))
+            self.assertTrue(any(key.hex() in e for e in found), (key, found))
+        # under base64, and in a binary file
+        self.assertTrue(any("6b6579" in e for e in self.found(base64.b64encode(self.xor(fb, b"key")).decode())))
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "blob.bin")
+            data = os.urandom(200_000)
+            with open(p, "wb") as fh:
+                fh.write(data[:100_000] + self.xor(fb, b"Xk9!q") + data[100_000:])
+            hits = utils.hunt_file(p, self.rxb, needles=self.nd)
+            self.assertEqual([h["flag"] for h in hits], [self.FLAG])
+
+    def test_partial_flag_and_prefix_password(self):
+        STORE.reset()
+        with tempfile.TemporaryDirectory() as d:
+            ctx = utils.Context(os.path.join(d, "x.bin"), "generic", out_root=d, prefixes=["shellmates"], quiet=True)
+            self.assertIn("shellmates", STORE.passwords())
+            self.assertIn("Shellmates", STORE.passwords())
+            ctx.hunt("part one: shellmates{first_half_\n", "a", harvest=False)
+            ctx.hunt("shellmates{complete_flag} and shellmates{other", "b", harvest=False)
+            self.assertEqual([m["flag"] for m in ctx.maybe], ["shellmates{first_half_", "shellmates{other"])
+            self.assertTrue(all(m["partial"] for m in ctx.maybe))
+            # a cut flag that a complete one explains is dropped from the report
+            ctx.hunt("shellmates{first_half_and_second}", "c", harvest=False)
+            self.assertEqual([m["flag"] for m in ctx.open_maybe()], ["shellmates{other"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                data = ctx.write_summary(announce=False)
+            self.assertEqual([m["flag"] for m in data["possible_flags"]], ["shellmates{other"])
+        STORE.reset()
+
+    def test_no_noise_on_random_data(self):
+        rnd = __import__("random").Random(7)
+        for _ in range(20):
+            blob = bytes(rnd.randrange(256) for _ in range(4000))
+            self.assertEqual(utils.hunt_text(blob.decode("latin-1"), self.rx, "t", needles=self.nd), [])
+            self.assertEqual(utils.hunt_text(blob.hex(), self.rx, "t", needles=self.nd), [])
+        numbers = " ".join(str(rnd.randrange(256)) for _ in range(3000))
+        self.assertEqual(utils.hunt_text(numbers, self.rx, "t", needles=self.nd), [])
+
 
 class FlagHunt(unittest.TestCase):
     def setUp(self):

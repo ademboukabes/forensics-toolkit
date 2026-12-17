@@ -18,6 +18,7 @@ bash "$HERE/gen_files.sh" "$W/data" >/dev/null 2>&1 || { echo "[-] generator fai
 python3 -I "$HERE/gen_pcap.py" "$W/data" >/dev/null 2>&1 || { echo "[-] pcap generator failed"; exit 1; }
 python3 -I "$HERE/gen_covert.py" "$W/data" >/dev/null 2>&1 || { echo "[-] covert pcap generator failed"; exit 1; }
 python3 -I "$HERE/gen_media.py" "$W/data" >"$W/gen_media.log" 2>&1 || { echo "[-] media generator failed (log: $W/gen_media.log)"; trap - EXIT; exit 1; }
+python3 -I "$HERE/gen_encodings.py" "$W/data" >/dev/null 2>&1 || { echo "[-] encodings generator failed"; exit 1; }
 bash "$HERE/gen_secrets.sh" "$W/data" >"$W/gen_secrets.log" 2>&1 || { echo "[-] secrets generator failed (log: $W/gen_secrets.log)"; trap - EXIT; exit 1; }
 
 # a capture hidden in a zip appended to an image: stego -> archive -> network
@@ -36,6 +37,8 @@ editcap -F pcapng "$W/data/net.pcap" "$W/data/tmp.pcapng" && \
 
 declare -A ARGS=(
   [locked.7z]="-P TopS3cret"
+  [shellmates_notes.txt]="-p shellmates"
+  [shellmates_blob.bin]="-p shellmates"
 )
 
 declare -A EXPECT=(
@@ -75,6 +78,8 @@ declare -A EXPECT=(
   [dtmf.wav]="flag{dtmf_decimal_ascii}"
   [multitap.wav]="keypadmessage"
   [sstv.wav]="flag{sstv_qr_decoded}"
+  [shellmates_notes.txt]="shellmates{decimal_bytes_decoded} shellmates{caesar_shift_found} shellmates{repeating_xor_k3y} shellmates{zlib_in_base64} shellmates{ascii85_blob} SHELLMATES{M0RSE_IN_A_LOG} shellmates{one_char_per_line}"
+  [shellmates_blob.bin]="shellmates{xor_key_from_prefix} shellmates{utf16_big_endian}"
 )
 
 fail=0; total=0
@@ -82,7 +87,8 @@ for f in appended_zip.png audio.wav exif.jpg lsb.bmp steghide_empty.jpg steghide
          xor.bin beacon.log nested.tar.gz locked.7z broken_header.pcap broken_block.pcapng \
          ipv6_options.pcap ttl_bits.pcap ip_id.pcap modbus_port.pcap custom_proto.pcap icmp_timing.pcap \
          image_with_capture.png secret_chain encrypted_note crash tls_case win_case win_disk.img \
-         raw_tcp.pcap udp_b64.pcap png_crc.png png_data.png morse.wav dtmf.wav multitap.wav sstv.wav; do
+         raw_tcp.pcap udp_b64.pcap png_crc.png png_data.png morse.wav dtmf.wav multitap.wav sstv.wav \
+         shellmates_notes.txt shellmates_blob.bin; do
   SECONDS=0
   # one output dir per target: archives add the reports of their extracted files
   # shellcheck disable=SC2086

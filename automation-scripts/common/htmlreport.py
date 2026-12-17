@@ -114,7 +114,8 @@ def _flag_blocks(flags, maybe, inherited=False):
             continue
         seen.append(m["flag"])
         out.append(f'<div class="maybe"><code>{_e(m["flag"])}</code>'
-                   f'<small>possible flag, prefix not given: rerun with -p. Found in {_e(m["source"])}</small></div>')
+                   f'<small>{"cut flag, no closing brace: look for the rest" if m.get("partial") else "possible flag, prefix not given: rerun with -p"}.'
+                   f' Found in {_e(m["source"])}</small></div>')
     if not out:
         if inherited:
             return ""

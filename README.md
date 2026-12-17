@@ -54,7 +54,8 @@ Then open `ftk-reports/index.html` in a browser: every flag, every report (files
 ## Highlights
 
 - **One command**: detects PCAP/PCAPNG (damaged ones too), memory dump, disk image, image/audio, archive or generic file and runs the matching module. Several files or whole folders at once.
-- **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, **single-byte XOR** (any key, found in linear time from the known prefix), `base64`, `base64url`, `hex`, `base32` and nested encodings, XORed layers included (`hex>xor(0x42)>base64`...), in ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file. Flags with a prefix you did not give (`-p` forgotten, unusual format) are still shown apart as **possible flags**, and the end of each run lists every candidate in one place.
+- **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, **single-byte XOR** (any key, found in linear time from the known prefix), `base64`, `base64url`, `hex`, `base32` and nested encodings, XORed layers included (`hex>xor(0x42)>base64`...), in ASCII, **UTF-16LE and UTF-16BE**. Also: hex with separators (`73 68`, `\x73`, `0x73,`), decimal, octal and binary bytes, URL and HTML escapes, ascii85 / base85 / base58, written morse, reversed base64, zlib / gzip / bzip2 / xz layers. Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file. Flags with a prefix you did not give (`-p` forgotten, unusual format) are still shown apart as **possible flags**, and the end of each run lists every candidate in one place.
+- **Known prefix (`-p shellmates` or `ftk prefix shellmates`)**: the encoded form of `shellmates{` is searched directly, so these cost nothing and give no noise: **every Caesar shift**, atbash, rot47, **repeating-key XOR** (the key is read off the prefix: `xor(key 627369646573 'bsides')`), one character per line / space / comma, fullwidth and styled unicode letters, invisible characters, unicode tag characters, zero-width binary. A flag cut without its closing brace is reported as a possible flag, and the prefix is also tried as a password (steghide, archives).
 - **Nothing left unopened**: files carved or extracted by any module (binwalk, foremost, disk recovery, exported HTTP objects, data after an image, archive content) are sent to their own module: a pcap in a zip appended to a PNG gets the full network analysis. Same content is never analysed twice.
 - **Files sent over raw sockets**: every TCP and UDP flow rebuilt as bytes (segments put back in order, retransmissions dropped), saved, hunted, and searched for files, as is or sent in base64 / hex: a zip sent with netcat gets the archive module.
 - **PNG repair and decoders**: damaged signature, picture size lowered to hide rows (found back from the CRC, or from the pixel data when the CRC was recomputed), wrong chunk names / CRCs, missing IEND; QR codes and text in images read (zbar, OCR); audio decoded: morse, DTMF (digits, phone multi-tap, decimal ASCII), SSTV images, pager / APRS / EAS signals.
@@ -174,7 +175,7 @@ ftk selftest                                 # full end-to-end test in the conta
 python -m unittest discover -s tests -v      # unit tests only, no external tool needed
 ```
 
-`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **50/50 tools ok, 104 unit tests, 44/44 flags**, in about 3 minutes.
+`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **50/50 tools ok, 112 unit tests, 53/53 flags**, in about 3 minutes.
 
 | Challenge | Hidden with |
 | :--- | :--- |
@@ -211,6 +212,8 @@ python -m unittest discover -s tests -v      # unit tests only, no external tool
 | `morse.wav` | morse code with noise |
 | `dtmf.wav` / `multitap.wav` | DTMF tones: decimal ASCII codes / phone keypad multi-tap |
 | `sstv.wav` | Robot 36 SSTV transmission of a QR code |
+| `shellmates_notes.txt` | (`-p shellmates`) a log hiding seven flags: decimal bytes, Caesar shift, hex of a repeating-key XOR, zlib in base64, ascii85, morse, one character per line |
+| `shellmates_blob.bin` | (`-p shellmates`) random bytes with a 7-byte-key XOR flag and a UTF-16BE flag |
 
 ## Tips and known limits
 
@@ -263,6 +266,7 @@ forensics-toolkit/
 - [x] Raw TCP / UDP streams and the files they carry
 - [x] PNG repair, QR codes, OCR, morse / DTMF / SSTV decoding
 - [x] HTML report
+- [x] Known-prefix hunt: Caesar, atbash, rot47, repeating-key XOR, split characters, unicode tricks; numeric / base85 / compressed layers
 - [ ] Suspicion scoring
 
 ## Contributing
