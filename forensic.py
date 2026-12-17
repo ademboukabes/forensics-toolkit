@@ -375,7 +375,7 @@ def main():
         except KeyboardInterrupt:
             bad("interrupted")
             sys.exit(130)
-        run_recap()
+        run_recap(args.out)
 
 
 if __name__ == "__main__":

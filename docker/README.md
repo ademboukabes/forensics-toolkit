@@ -48,7 +48,8 @@ cp chall.tar /scratch/ && cd /scratch && tar xf chall.tar
 | Disk | Sleuth Kit, ewf-tools (E01), testdisk / photorec, Dissect (`target-query`, `target-shell`) |
 | Memory | Volatility 3 (+ pycryptodome, yara-python), pypykatz |
 | Network | tshark, capinfos, pcapfix, tcpflow, ngrep, scapy, pyshark |
-| Stego / media | pngcheck, zsteg, steghide, stegseek, sox, ffmpeg, ImageMagick |
+| Stego / media | pngcheck, zsteg, steghide, stegseek, sox, ffmpeg, ImageMagick, zbarimg (QR codes), tesseract (OCR) |
+| Audio signals | multimon-ng (DTMF, morse, POCSAG, FLEX, AFSK1200/APRS, EAS), sstv (SSTV decoder), pysstv (encoder) |
 | Windows artefacts | Hayabusa (EVTX + Sigma), Dissect (`dissect.eventlog`, `dissect.regf`), python-evtx, RegRipper (`rip`), regipy, pypykatz (`pypykatz registry`, `pypykatz lsa minidump`) |
 | Documents | oletools (`olevba`...), pdf-parser, pdfid, oledump |
 | Passwords | John the Ripper jumbo (+ all `*2john`), bkcrack, rockyou (`/usr/share/wordlists/rockyou.txt`) |

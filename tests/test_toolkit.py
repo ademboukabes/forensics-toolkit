@@ -5,6 +5,7 @@ Run: python -m unittest discover -s tests -v
 
 import base64
 import codecs
+import json
 import os
 import re
 import struct
@@ -18,12 +19,12 @@ sys.path.insert(0, os.path.join(ROOT, "automation-scripts"))
 sys.path.insert(0, ROOT)
 
 from archive import archive_scan  # noqa: E402
-from common import cryptotry, keyfind, psdecode, utils  # noqa: E402
+from common import cryptotry, htmlreport, keyfind, psdecode, utils  # noqa: E402
 from common.secrets import STORE, SecretStore  # noqa: E402
 from coredump import coredump_scan  # noqa: E402
 from memory import memory_scan  # noqa: E402
-from network import covert, ics, pcap_scan, pcapreader  # noqa: E402
-from steganography import stego_scan  # noqa: E402
+from network import covert, ics, pcap_scan, pcapreader, streams  # noqa: E402
+from steganography import audio, pngfix, stego_scan  # noqa: E402
 from windows import windows_scan  # noqa: E402
 
 import forensic  # noqa: E402
@@ -984,6 +985,280 @@ class FinalPass(unittest.TestCase):
             STORE.harvest("zip -P 'N0tInAnyList!' a.zip loot.txt", "script")
             forensic.final_pass(a)
             self.assertTrue(forensic._pending[0].done)
+
+
+# ---------------------------------------------------------------------------
+# raw streams, PNG repair, audio decoders, HTML report
+# ---------------------------------------------------------------------------
+
+def _read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def tcp_pkt(n, src, sport, dst, dport, seq, payload=b"", flags=0x18):
+    p = pcapreader.Packet(n, float(n))
+    p.src, p.dst, p.proto, p.sport, p.dport = src, dst, 6, sport, dport
+    p.fields = {"tcp.seq": (seq, 4), "tcp.flags": (flags, 1)}
+    p.payload = payload
+    return p
+
+
+def udp_pkt(n, src, sport, dst, dport, payload):
+    p = pcapreader.Packet(n, float(n))
+    p.src, p.dst, p.proto, p.sport, p.dport = src, dst, 17, sport, dport
+    p.payload = payload
+    return p
+
+
+def tcp_send(data, isn, mss=100, start=1):
+    pk = [tcp_pkt(start, "10.0.0.1", 5000, "10.0.0.2", 4444, isn, flags=0x02)]
+    segs = [tcp_pkt(start + 1 + i, "10.0.0.1", 5000, "10.0.0.2", 4444, (isn + 1 + off) & 0xFFFFFFFF,
+                    data[off:off + mss]) for i, off in enumerate(range(0, len(data), mss))]
+    if len(segs) > 5:
+        segs[1], segs[3] = segs[3], segs[1]      # out of order
+        segs.insert(5, segs[2])                   # retransmission
+    return pk + segs
+
+
+def zip_bytes(name, text):
+    import io
+    import zipfile
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, text)
+    return b.getvalue()
+
+
+class RawStreams(unittest.TestCase):
+    def test_tcp_reassembly(self):
+        data = bytes(range(256)) * 8
+        fl = streams.flows(tcp_send(data, 1000))
+        self.assertEqual(len(fl), 1)
+        self.assertEqual(streams.flow_bytes(fl[0]), (data, 0))
+
+    def test_tcp_sequence_wraps(self):
+        data = os.urandom(1500)
+        fl = streams.flows(tcp_send(data, 0xFFFFFF00))
+        self.assertEqual(streams.flow_bytes(fl[0])[0], data)
+
+    def test_hole_is_zero_filled(self):
+        pk = [tcp_pkt(1, "a", 1, "b", 2, 99, flags=0x02), tcp_pkt(2, "a", 1, "b", 2, 100, b"AAAA"),
+              tcp_pkt(3, "a", 1, "b", 2, 108, b"CCCC")]
+        self.assertEqual(streams.flow_bytes(streams.flows(pk)[0]), (b"AAAA\0\0\0\0CCCC", 1))
+
+    def test_files_found(self):
+        z = zip_bytes("a.txt", "x" * 100)
+        png = b"\x89PNG\r\n\x1a\n" + b"\0" * 40
+        self.assertEqual(streams.find_files(z), [(0, "zip")])
+        self.assertEqual(streams.find_files(b"hello " * 10 + png), [(60, "png")])
+        enc = b"data follows\n" + base64.encodebytes(z) + b"\nbye"
+        layers = streams.decoded_layers(enc)
+        self.assertEqual([(l[0], streams.file_type(l[2])) for l in layers], [("base64", "zip")])
+        self.assertIsNone(streams.file_type(b"just some text, nothing else"))
+
+    def test_extract_sends_files_to_their_module(self):
+        z = zip_bytes("loot/flag.txt", "padding\n" * 30 + "flag{raw_tcp_zip}")
+        pk = tcp_send(z, 5, mss=20)
+        pk += [udp_pkt(100 + i, "10.0.0.3", 7000, "10.0.0.4", 9999, ln + b"\n")
+               for i, ln in enumerate(base64.encodebytes(z).split(b"\n")) if ln]
+        pk += [udp_pkt(200, "10.0.0.3", 53, "10.0.0.4", 53, b"dns is skipped")]
+        with tempfile.TemporaryDirectory() as d:
+            ctx = utils.Context(os.path.join(d, "c.pcap"), "network", out_root=d, quiet=True)
+            streams.extract(ctx, pk)
+            kids = sorted(os.path.basename(c) for c in ctx.children)
+            self.assertEqual(kids, ["tcp_0001_at0.zip", "udp_0002_base64_at0.zip"])
+            for c in ctx.children:
+                with open(c, "rb") as fh:
+                    self.assertEqual(fh.read(), z)
+            index = _read(os.path.join(ctx.outdir, "streams_raw", "index.tsv"))
+            self.assertIn("10.0.0.1:5000 > 10.0.0.2:4444", index)
+            self.assertNotIn(":53", index)
+
+    def test_http_left_to_export_objects(self):
+        pk = tcp_send(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" + zip_bytes("a", "b" * 400), 1, mss=60)
+        with tempfile.TemporaryDirectory() as d:
+            ctx = utils.Context(os.path.join(d, "c.pcap"), "network", out_root=d, quiet=True)
+            streams.extract(ctx, pk)
+            self.assertEqual(ctx.children, [])
+
+
+def build_png(w, h, color=2, rows=None):
+    import zlib as z
+    stride = w * {0: 1, 2: 3, 6: 4}[color]
+    raw = b"".join(b"\0" + (rows(y) if rows else bytes([y % 256]) * stride) for y in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, color, 0, 0, 0)
+    return (pngfix.SIG + pngfix.chunk(b"IHDR", ihdr) + pngfix.chunk(b"IDAT", z.compress(raw))
+            + pngfix.chunk(b"IEND", b""))
+
+
+def set_ihdr(png, w=None, h=None, fix_crc=False):
+    body = bytearray(png[16:29])
+    if w:
+        body[0:4] = struct.pack(">I", w)
+    if h:
+        body[4:8] = struct.pack(">I", h)
+    out = bytearray(png)
+    out[16:29] = body
+    if fix_crc:
+        out[29:33] = struct.pack(">I", zlib.crc32(b"IHDR" + bytes(body)) & 0xFFFFFFFF)
+    return bytes(out)
+
+
+class PngRepair(unittest.TestCase):
+    def test_clean_png_untouched(self):
+        rep = pngfix.repair(build_png(30, 20))
+        self.assertEqual((rep.fixes, rep.fixed), ([], None))
+
+    def test_height_from_crc(self):
+        rep = pngfix.repair(set_ihdr(build_png(60, 90), h=40))
+        self.assertEqual((rep.width, rep.height), (60, 90))
+        self.assertEqual(pngfix.repair(rep.fixed).fixes, [])
+
+    def test_width_from_crc(self):
+        rep = pngfix.repair(set_ihdr(build_png(77, 20), w=50))
+        self.assertEqual((rep.width, rep.height), (77, 20))
+
+    def test_both_sides_from_crc(self):
+        rep = pngfix.repair(set_ihdr(build_png(33, 21), w=10, h=10))
+        self.assertEqual((rep.width, rep.height), (33, 21))
+
+    def test_height_from_pixel_data_when_crc_recomputed(self):
+        rep = pngfix.repair(set_ihdr(build_png(40, 120, color=0), h=30, fix_crc=True))
+        self.assertEqual(rep.height, 120)
+        self.assertTrue(any("120 rows" in f for f in rep.fixes))
+
+    def test_signature_chunk_names_and_iend(self):
+        png = build_png(8, 8)
+        png = b"\0" * 8 + png[8:]
+        png = png.replace(b"IDAT", b"idat", 1)
+        png = png[:png.find(b"IEND") - 4]
+        rep = pngfix.repair(png)
+        self.assertEqual(rep.fixed, build_png(8, 8))
+        self.assertEqual(len(rep.fixes), 3)
+
+    def test_text_and_unknown_chunks_extracted(self):
+        png = build_png(4, 4)
+        i = png.find(b"IDAT") - 4
+        ztxt = pngfix.chunk(b"zTXt", b"Comment\x00\x00" + zlib.compress(b"flag{in_ztxt}"))
+        priv = pngfix.chunk(b"flAg", b"secret bytes")
+        rep = pngfix.repair(png[:i] + ztxt + priv + png[i:])
+        self.assertIsNone(rep.fixed)
+        names = [n for n, _ in rep.extra]
+        self.assertTrue(any(n.startswith("zTXt") for n in names) and any("flAg" in n for n in names))
+        self.assertIn(b"flag{in_ztxt}", b"".join(b for _, b in rep.extra))
+
+    def test_damaged_signature_detected_as_png(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.bin")
+            with open(p, "wb") as fh:
+                fh.write(b"\0" * 8 + build_png(4, 4)[8:])
+            self.assertEqual(stego_scan.kind(p), "png")
+
+
+@unittest.skipUnless(have("numpy"), "numpy not installed")
+class AudioDecoders(unittest.TestCase):
+    RATE = 8000
+    MORSE = {v: k for k, v in audio.MORSE.items()}
+
+    def tone(self, freqs, sec):
+        import numpy as np
+        t = np.arange(int(self.RATE * sec)) / self.RATE
+        return sum(np.sin(2 * np.pi * f * t) for f in freqs) * 0.3 / len(freqs)
+
+    def gap(self, sec):
+        import numpy as np
+        return np.zeros(int(self.RATE * sec))
+
+    def morse(self, text, unit, freq=700):
+        import numpy as np
+        parts = [self.gap(0.3)]
+        for word in text.split():
+            for ch in word:
+                for sym in self.MORSE[ch]:
+                    parts += [self.tone([freq], unit if sym == "." else 3 * unit), self.gap(unit)]
+                parts.append(self.gap(2 * unit))
+            parts.append(self.gap(4 * unit))
+        x = np.concatenate(parts)
+        return x + np.random.default_rng(1).normal(0, 0.01, len(x))
+
+    def test_morse_any_speed(self):
+        for unit in (0.04, 0.08, 0.2):
+            self.assertEqual(audio.morse_decode(self.morse("SOS 2024 CTF_FLAG", unit))[0], "SOS 2024 CTF_FLAG")
+
+    def test_no_morse_in_noise_or_dtmf(self):
+        import numpy as np
+        rng = np.random.default_rng(2)
+        self.assertIsNone(audio.morse_decode(rng.normal(0, 0.2, self.RATE * 3)))
+        keys = np.concatenate([np.concatenate([self.tone([697, 1209], 0.1), self.gap(0.1)]) for _ in range(20)])
+        self.assertIsNone(audio.morse_decode(keys))
+
+    def dtmf(self, keys, press=0.08, gap=0.06, letter_gap=None):
+        import numpy as np
+        f = {"1": (697, 1209), "2": (697, 1336), "3": (697, 1477), "4": (770, 1209), "5": (770, 1336),
+             "6": (770, 1477), "7": (852, 1209), "8": (852, 1336), "9": (852, 1477), "0": (941, 1336),
+             "*": (941, 1209), "#": (941, 1477)}
+        parts = [self.gap(0.2)]
+        for grp in keys:
+            for k in grp:
+                parts += [self.tone(f[k], press), self.gap(gap)]
+            if letter_gap:
+                parts.append(self.gap(letter_gap))
+        return np.concatenate(parts)
+
+    def test_dtmf_digits_and_decimal_ascii(self):
+        digits = "".join(str(ord(c)) for c in "flag{d}")
+        presses = audio.dtmf_presses(self.dtmf([digits]))
+        got = "".join(k for k, _s, _e in presses)
+        self.assertEqual(got, digits)
+        self.assertEqual(audio.decimal_ascii(got), "flag{d}")
+        self.assertEqual(audio.dtmf_presses(self.dtmf(["*#0"]))[1][0], "#")
+
+    def test_dtmf_multitap(self):
+        x = self.dtmf(["44", "33", "555", "555", "666"], letter_gap=0.4)
+        self.assertEqual(audio.multitap(audio.dtmf_presses(x)), "hello")
+
+    def test_decimal_ascii_rejects_non_text(self):
+        self.assertIsNone(audio.decimal_ascii("000000"))
+        self.assertIsNone(audio.decimal_ascii("12"))
+
+
+class HtmlReport(unittest.TestCase):
+    def report(self, root, name, target, flags=(), module="stego"):
+        d = os.path.join(root, name)
+        os.makedirs(d)
+        data = {"target": target, "module": module, "elapsed_seconds": 1,
+                "flags": [{"flag": f, "encoding": "plain", "source": "x.txt"} for f in flags],
+                "possible_flags": [], "notes": ["note <b>bold</b>"], "artifacts": [], "tools": {"file": "ok"}}
+        with open(os.path.join(d, "summary.json"), "w") as fh:
+            json.dump(data, fh)
+        with open(os.path.join(d, "out file.txt"), "w") as fh:
+            fh.write("x")
+        return d
+
+    def test_index_tree_and_inherited_flags(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = self.report(root, "stego_a.png_1", "/work/a.png")
+            self.report(root, "stego_fixed.png_2", f"/work/ftk-reports/{os.path.basename(parent)}/fixed.png",
+                        flags=["flag{child}"])
+            htmlreport.write_index(root, rerender=True)
+            index = _read(os.path.join(root, "index.html"))
+            self.assertLess(index.index("a.png"), index.index("fixed.png"))
+            self.assertIn("extracted: ", index)
+            page = _read(os.path.join(parent, "report.html"))
+            self.assertIn("flag{child}", page)
+            self.assertIn("extracted from this file", page)
+            self.assertIn("note &lt;b&gt;bold&lt;/b&gt;", page)
+            self.assertIn('href="out%20file.txt"', page)
+
+    def test_hostile_names_escaped(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.report(root, "generic_x_1", "/work/<script>alert(1)</script>.bin", flags=["flag{<i>}"])
+            htmlreport.write_index(root, rerender=True)
+            for f in ("index.html", os.path.join("generic_x_1", "report.html")):
+                html_text = _read(os.path.join(root, f))
+                self.assertNotIn("<script>", html_text)
+                self.assertNotIn("<i>", html_text)
 
 
 if __name__ == "__main__":

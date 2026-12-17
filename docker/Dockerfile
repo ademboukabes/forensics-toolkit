@@ -88,6 +88,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       pcapfix libcompress-raw-lzma-perl \
     && rm -rf /var/lib/apt/lists/*
 
+#     audio: multimon-ng (POCSAG, AFSK/APRS, EAS, DTMF...), numpy, sstv (SSTV decoder,
+#     github.com/unexcellent/sstv-py), pysstv (SSTV encoder for the selftest); zbar: QR codes;
+#     tesseract: text in repaired / decoded images; qrcode: selftest generator
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      multimon-ng zbar-tools tesseract-ocr tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir numpy "sstv==0.2.0" "pysstv==0.5.10" "qrcode==8.2"
+
 # --- the toolkit ------------------------------------------------------------------
 COPY forensic.py requirements.txt /opt/ftk/
 COPY automation-scripts /opt/ftk/automation-scripts

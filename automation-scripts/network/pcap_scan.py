@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.secrets import STORE  # noqa: E402
 from common.utils import (add_common_args, context_from_args, hunt_dir,  # noqa: E402
                           safe_name, warn, which)
-from network import covert, ics  # noqa: E402
+from network import covert, ics, streams  # noqa: E402
 
 EXPORT_PROTOCOLS = ["http", "smb", "ftp-data", "tftp", "imf", "dicom"]
 FOLLOW_BATCH = 20
@@ -358,6 +358,8 @@ def scan(ctx, max_streams=200):
         return ctx.write_summary()
     repair(ctx)
     pkts = covert.analyse(ctx)
+    if ctx.extract:
+        streams.extract(ctx, pkts)
     rules = ics.detect_decode_as(pkts)
     del pkts
     if rules:

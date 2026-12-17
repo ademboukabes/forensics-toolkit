@@ -45,3 +45,7 @@ john|passwords|john --list=build-info
 zip2john|passwords|test -x /opt/john/run/zip2john
 bkcrack|passwords|bkcrack --help
 rockyou|passwords|test -s /usr/share/wordlists/rockyou.txt
+multimon-ng|audio|multimon-ng -h 2>&1 | grep -q DTMF
+sstv|audio|python3 -c "import sstv, numpy; sstv.Mode.ROBOT_36"
+zbarimg|stego|zbarimg --version
+tesseract|stego|tesseract --version

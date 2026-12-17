@@ -7,7 +7,7 @@
 
 Automates the first hour of a forensics challenge. Point it at a file: it detects what it is, runs the right tools in the right order, extracts everything it can and **hunts for the flag in every output**, decoded or not.
 
-Ships with a **ready-to-use Docker environment** (46 tools, native on Apple Silicon) and the `ftk` command to drive it from macOS or Linux.
+Ships with a **ready-to-use Docker environment** (50 tools, native on Apple Silicon) and the `ftk` command to drive it from macOS or Linux.
 
 Built for CTFs (intermediate to hard forensics) and first-pass DFIR triage.
 
@@ -49,13 +49,16 @@ ftk shell                             # Linux shell with every tool, in this fol
 ftk run vol -f mem.raw windows.pslist # a single command
 ```
 
-Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracted files.
+Then open `ftk-reports/index.html` in a browser: every flag, every report (files extracted by an analysis listed under it), notes, images and output files, one click away. Same content in `summary.md` for the terminal.
 
 ## Highlights
 
 - **One command**: detects PCAP/PCAPNG (damaged ones too), memory dump, disk image, image/audio, archive or generic file and runs the matching module. Several files or whole folders at once.
 - **Flag hunter everywhere**: plain, case-insensitive prefixes, `rot13`, reversed, **single-byte XOR** (any key, found in linear time from the known prefix), `base64`, `base64url`, `hex`, `base32` and nested encodings, XORed layers included (`hex>xor(0x42)>base64`...), in ASCII **and UTF-16LE** (Windows memory). Streams multi-GB files without loading them in RAM. Runs on every tool output and every extracted file. Flags with a prefix you did not give (`-p` forgotten, unusual format) are still shown apart as **possible flags**, and the end of each run lists every candidate in one place.
 - **Nothing left unopened**: files carved or extracted by any module (binwalk, foremost, disk recovery, exported HTTP objects, data after an image, archive content) are sent to their own module: a pcap in a zip appended to a PNG gets the full network analysis. Same content is never analysed twice.
+- **Files sent over raw sockets**: every TCP and UDP flow rebuilt as bytes (segments put back in order, retransmissions dropped), saved, hunted, and searched for files, as is or sent in base64 / hex: a zip sent with netcat gets the archive module.
+- **PNG repair and decoders**: damaged signature, picture size lowered to hide rows (found back from the CRC, or from the pixel data when the CRC was recomputed), wrong chunk names / CRCs, missing IEND; QR codes and text in images read (zbar, OCR); audio decoded: morse, DTMF (digits, phone multi-tap, decimal ASCII), SSTV images, pager / APRS / EAS signals.
+- **HTML report**: `index.html` with every flag and report of the folder, one `report.html` per file with its images, notes and outputs, readable offline.
 - **Covert channels and ICS**: header fields, payload columns and timing of every packet group rebuilt and hunted, Modbus / S7comm / DNP3 recognised on any port.
 - **Secrets shared between files**: passwords, keys, IVs, TLS key logs, private keys and NTLM hashes seen anywhere in the run (scripts, shell histories, command lines in memory or event logs, registry, captured credentials, keys found in a core dump) are collected in `secrets.txt`. Once every file is analysed, what stayed locked is tried again with them: archives, steghide, TLS captures, and encrypted files (AES ECB/CBC/CTR/GCM, ChaCha20, RC4, XOR, `openssl enc`).
 - **Keys in memory**: AES key schedules (both byte layouts, OpenSSL included) and RC4 states found in core dumps, process dumps and RAM, RC4 states rewound to the start of their keystream, and the dump decrypted with them (the CBC IV is searched in memory too).
@@ -73,8 +76,8 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 | **Archive** | zip, 7z, rar, tar, gzip, bzip2, xz, zstd, cab: listing, comments, extraction (no password, `--password` values, classic ones like `infected`), **nested archives** (each extracted file goes to its module), mixed archives keep their clear entries; if still locked: john hash (`zip2john`, `7z2john`, `rar2john`) and a **bkcrack** hint for ZipCrypto | `7z`, John the Ripper |
 | **Disk / generic** | type, MD5/SHA1/SHA256, EXIF, full ASCII + UTF-16 strings, binwalk + extraction, foremost carving. On disk images: partitions, file systems, full and **deleted** file listings, interesting paths (shell histories, hives, EVTX, Desktop, `.kdbx`...), file recovery | `file`, `exiftool`, `binwalk`, `foremost`, Sleuth Kit |
 | **Memory** | OS detection (Windows/Linux/macOS), ~20 Volatility 3 plugins **in parallel** (names matched to the installed version), suspicious processes, malfind summary, `powershell -enc` decoding, automatic `dumpfiles` of user files and executables dropped in AppData/Temp (Vista+ and XP paths), raw dump flag hunt, **AES keys and RC4 states** in the dump (`crypto_keys.txt`, reused on the encrypted files of the run) | Volatility 3 |
-| **Network** | **damaged capture repair** (pcapfix, bad header / broken blocks / truncated), **covert channel hunting** (IP ID, TTL, ToS, IPv6 flow label and extension header options, TCP seq / ack / window / urgent / options, ICMP id / seq, UDP source port, payload columns, inter-arrival timing; packets split per port, length and rare message type, re-sorted by any counter field; results in `covert_channels.txt`), **ICS / IoT**: Modbus, S7comm, DNP3 detected on non-standard ports and decoded, Modbus register writes and reads rebuilt as text, verbose dumps of S7comm, DNP3, EtherNet/IP, CIP, HART-IP, BACnet, IEC 104, OPC UA, MQTT, CoAP, GOOSE..., capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding**, **TLS decryption** with a key log (`SSLKEYLOGFILE`) or RSA key found anywhere in the run | `tshark`, `capinfos`, `pcapfix` |
-| **Stego** | EXIF, `pngcheck`, **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, audio spectrogram | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, Pillow |
+| **Network** | **damaged capture repair** (pcapfix, bad header / broken blocks / truncated), **covert channel hunting** (IP ID, TTL, ToS, IPv6 flow label and extension header options, TCP seq / ack / window / urgent / options, ICMP id / seq, UDP source port, payload columns, inter-arrival timing; packets split per port, length and rare message type, re-sorted by any counter field; results in `covert_channels.txt`), **ICS / IoT**: Modbus, S7comm, DNP3 detected on non-standard ports and decoded, Modbus register writes and reads rebuilt as text, verbose dumps of S7comm, DNP3, EtherNet/IP, CIP, HART-IP, BACnet, IEC 104, OPC UA, MQTT, CoAP, GOOSE..., capinfos, protocol hierarchy, conversations, HTTP requests (auth, cookies, POST bodies), HTTP Basic decoding, DNS (+ **DNS exfiltration rebuild**), TLS SNI, credentials (FTP/POP/IMAP/SMTP/HTTP/Telnet/NTLM/Kerberos), exported objects (HTTP/SMB/FTP/TFTP/IMF/DICOM), TCP streams, **ICMP exfiltration**, **USB keyboard decoding**, **raw TCP / UDP streams** rebuilt as bytes and searched for files (as is, base64, hex) sent to their module (`streams_raw/`), **TLS decryption** with a key log (`SSLKEYLOGFILE`) or RSA key found anywhere in the run | `tshark`, `capinfos`, `pcapfix` |
+| **Stego** | EXIF, `pngcheck`, **PNG repair** (signature, size hidden in IHDR found from the CRC or the pixel data, chunk names, CRCs, IEND, text and unknown chunks extracted; `fixed.png` analysed again), **data appended after IEND/EOI**, binwalk, `zsteg -a`, steghide (empty password), `stegseek` seed check + wordlist crack, **bit planes** (StegSolve-like) and raw LSB streams, **QR codes / barcodes**, **OCR**. Audio: spectrogram, **morse** (any speed), **DTMF** (digits, multi-tap letters, decimal ASCII), **SSTV** images (Robot, Martin, Scottie, PD... modes), POCSAG / FLEX / AFSK1200 / EAS (multimon-ng) | `exiftool`, `pngcheck`, `binwalk`, `zsteg`, `steghide`, `stegseek`, `sox`, `zbarimg`, `tesseract`, `multimon-ng`, `sstv`, Pillow, numpy |
 
 ## The `ftk` command
 
@@ -86,7 +89,7 @@ Then read `ftk-reports/<...>/summary.md` first: flag candidates, notes, extracte
 | `ftk prefix <prefix>` | default flag prefix for the event (`ftk prefix shellmates`), used when no `-p` is given; `ftk prefix --clear` to remove |
 | `ftk analyse <files...> [options]` | run the toolkit, same options as below, reports in `./ftk-reports` |
 | `ftk run <cmd...>` | run one command in the container; piped input works (`cat x \| ftk run base64 -d`) |
-| `ftk doctor` | check all 46 tools and the Docker RAM |
+| `ftk doctor` | check all 50 tools and the Docker RAM |
 | `ftk selftest` | unit tests + generated challenges, checks every flag is found |
 | `ftk install` | symlink `ftk` into your PATH |
 | `ftk update` | `git pull` + rebuild |
@@ -127,7 +130,10 @@ When several files are analysed, a last report `secrets_run_<date>/` lists the s
 ## Output
 
 ```
-ftk-reports/network_capture.pcapng_20261211-120000/
+ftk-reports/
+├── index.html            # every flag and report of the folder: open this first
+└── network_capture.pcapng_20261211-120000/
+├── report.html           # this file: flags, notes, images, links to every output
 ├── summary.md            # flag candidates, notes, extracted artifacts, tool status
 ├── summary.json          # same, machine readable
 ├── protocol_hierarchy.txt
@@ -135,7 +141,8 @@ ftk-reports/network_capture.pcapng_20261211-120000/
 ├── dns_queries.tsv
 ├── dns_exfil_<domain>.txt
 ├── credentials.txt
-├── streams/              # followed TCP streams
+├── streams/              # followed TCP streams (text)
+├── streams_raw/          # every TCP / UDP flow as bytes, index.tsv, files/ found inside
 ├── objects/http/         # exported files
 └── usb_keyboard.txt      # if a USB keyboard capture was found
 ```
@@ -167,7 +174,7 @@ ftk selftest                                 # full end-to-end test in the conta
 python -m unittest discover -s tests -v      # unit tests only, no external tool needed
 ```
 
-`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **46/46 tools ok, 79 unit tests, 36/36 flags**, in about 2 minutes.
+`ftk selftest` generates challenges with known flags and checks the toolkit finds them all. Current result on Apple Silicon: **50/50 tools ok, 104 unit tests, 44/44 flags**, in about 3 minutes.
 
 | Challenge | Hidden with |
 | :--- | :--- |
@@ -197,6 +204,13 @@ python -m unittest discover -s tests -v      # unit tests only, no external tool
 | `tls_case/` | TLS 1.3 HTTPS capture + the browser's key log, analysed after the capture |
 | `win_case/` | Security.evtx (`powershell -enc` in a 4688), PowerShell/Operational.evtx (base64 cut across two 4104 parts), NTUSER.DAT (encoded Run key) |
 | `win_disk.img` | the same artefacts inside a FAT disk image: recovered, then analysed together |
+| `raw_tcp.pcap` | zip sent over a bare TCP socket (netcat), segments out of order and retransmitted |
+| `udp_b64.pcap` | PNG sent as base64 lines in UDP datagrams, flag in a compressed zTXt chunk |
+| `png_crc.png` | height lowered in IHDR (CRC left as is), QR code in the hidden rows |
+| `png_data.png` | height lowered with a recomputed CRC and a wiped signature, text in the hidden rows (OCR) |
+| `morse.wav` | morse code with noise |
+| `dtmf.wav` / `multitap.wav` | DTMF tones: decimal ASCII codes / phone keypad multi-tap |
+| `sstv.wav` | Robot 36 SSTV transmission of a QR code |
 
 ## Tips and known limits
 
@@ -217,12 +231,12 @@ forensics-toolkit/
 ├── forensic.py              # toolkit CLI + type detection
 ├── automation-scripts/
 │   ├── archive/             # zip / 7z / rar / tar... extraction
-│   ├── common/              # runner, flag hunter, secrets store, ciphers, key search, PowerShell decoder
+│   ├── common/              # runner, flag hunter, secrets store, ciphers, key search, PowerShell decoder, HTML report
 │   ├── coredump/            # core dumps, minidumps, process memory
 │   ├── disk/                # disk images & generic files
 │   ├── memory/              # Volatility 3 automation
-│   ├── network/             # tshark automation, pcap reader, covert channels, ICS
-│   ├── steganography/       # image / audio stego
+│   ├── network/             # tshark automation, pcap reader, raw streams, covert channels, ICS
+│   ├── steganography/       # image / audio stego, PNG repair, audio decoders
 │   └── windows/             # EVTX, registry, Prefetch, LNK
 ├── docker/
 │   ├── Dockerfile           # the CTF environment image
@@ -246,6 +260,9 @@ forensics-toolkit/
 - [x] TLS decryption when a key log or RSA key is found in the run
 - [x] Secrets shared between files, second pass on what stayed locked
 - [x] Core dump module: AES / RC4 key search, in-memory decryption
+- [x] Raw TCP / UDP streams and the files they carry
+- [x] PNG repair, QR codes, OCR, morse / DTMF / SSTV decoding
+- [x] HTML report
 - [ ] Suspicion scoring
 
 ## Contributing

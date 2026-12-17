@@ -246,7 +246,11 @@ case "$cmd" in
     analyse . ${opts[@]+"${opts[@]}"} || true
     echo >&2
     info "folder:  cd $dir"
-    info "reports: open $dir/ftk-reports"
+    if [ -f "$dir/ftk-reports/index.html" ]; then
+      info "report:  open $dir/ftk-reports/index.html"
+    else
+      info "reports: open $dir/ftk-reports"
+    fi
     ;;
 
   run|exec)

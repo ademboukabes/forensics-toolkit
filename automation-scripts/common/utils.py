@@ -14,6 +14,7 @@ import threading
 import time
 from datetime import datetime
 
+from common import htmlreport  # noqa: E402
 from common.secrets import STORE
 
 DEFAULT_PREFIXES = ["flag", "ctf", "shellmates", "htb", "thm", "picoctf", "ductf", "csawctf"]
@@ -541,6 +542,7 @@ class Context:
             "target": self.target,
             "module": self.module,
             "elapsed_seconds": elapsed,
+            "finished": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "flags": self.flags,
             "possible_flags": self.maybe,
             "notes": self.notes,
@@ -568,6 +570,11 @@ class Context:
         lines += [f"| {k} | {v} |" for k, v in sorted(self.tools.items())]
         with open(self.path("summary.md"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
+        try:
+            htmlreport.write_report(data, self.outdir)
+            htmlreport.write_index(os.path.dirname(self.outdir))
+        except OSError as e:
+            warn(f"HTML report not written: {e}")
 
         print()
         good(f"Report: {self.outdir}/summary.md  ({elapsed}s)")
@@ -598,6 +605,11 @@ def run_recap(out=None):
     """End of a multi-report run: every flag and lookalike in one place."""
     ctxs = [c for c in RUN_CONTEXTS if c.flags or c.maybe]
     if len(RUN_CONTEXTS) < 2:
+        if out and os.path.isdir(out):
+            try:
+                htmlreport.write_index(out, rerender=True)
+            except OSError:
+                pass
         return
     print()
     flags, maybe = {}, {}
@@ -618,6 +630,12 @@ def run_recap(out=None):
         warn("Possible flags with a prefix you did not give (rerun with -p <prefix>):")
         for f, d in list(maybe.items())[:10]:
             print("    " + _c("1;33", f) + f"   ({os.path.basename(d)})")
+    if out and os.path.isdir(out):
+        try:
+            htmlreport.write_index(out, rerender=True)
+            info(f"Open in a browser: {os.path.join(os.path.abspath(out), 'index.html')}")
+        except OSError as e:
+            warn(f"HTML index not written: {e}")
     return ctxs
 
 
