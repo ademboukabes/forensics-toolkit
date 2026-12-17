@@ -55,6 +55,9 @@ def bad(msg):
 # ---------------------------------------------------------------------------
 
 
+RUN_CONTEXTS = []   # every Context of this process, for the end-of-run recap
+
+
 def build_flag_regex(prefixes=None, custom_regex=None):
     """Compile the flag regex (str) and its bytes twin.
 
@@ -401,6 +404,7 @@ class Context:
         self.tools = {}  # tool label -> status
         self._lock = threading.Lock()
         self.started = time.time()
+        RUN_CONTEXTS.append(self)
 
     # -- paths -------------------------------------------------------------
     def path(self, *parts):
@@ -531,7 +535,7 @@ class Context:
         return rc, out
 
     # -- reporting -----------------------------------------------------------
-    def write_summary(self):
+    def write_summary(self, announce=True):
         elapsed = round(time.time() - self.started, 1)
         data = {
             "target": self.target,
@@ -567,7 +571,9 @@ class Context:
 
         print()
         good(f"Report: {self.outdir}/summary.md  ({elapsed}s)")
-        if self.flags:
+        if not announce:
+            pass
+        elif self.flags:
             uniq = []
             for f in self.flags:
                 if f["flag"] not in uniq:
@@ -578,7 +584,7 @@ class Context:
         else:
             warn("No flag found automatically: check the notes and raw outputs.")
         other = [m["flag"] for m in self.maybe if m["flag"] not in {f["flag"] for f in self.flags}]
-        if other:
+        if other and announce:
             warn("Possible flags with a prefix you did not give (rerun with -p <prefix> to hunt it in every encoding):")
             for u in other[:10]:
                 print("    " + _c("1;33", u))
@@ -586,6 +592,33 @@ class Context:
         if missing:
             warn("Missing tools: " + ", ".join(sorted(missing)))
         return data
+
+
+def run_recap(out=None):
+    """End of a multi-report run: every flag and lookalike in one place."""
+    ctxs = [c for c in RUN_CONTEXTS if c.flags or c.maybe]
+    if len(RUN_CONTEXTS) < 2:
+        return
+    print()
+    flags, maybe = {}, {}
+    for c in RUN_CONTEXTS:
+        for f in c.flags:
+            flags.setdefault(f["flag"], c.outdir)
+        for m in c.maybe:
+            if m["flag"] not in flags:
+                maybe.setdefault(m["flag"], c.outdir)
+    maybe = {k: v for k, v in maybe.items() if k not in flags}
+    if flags:
+        good(f"Run summary: {len(flags)} flag candidate(s)")
+        for f, d in flags.items():
+            print("    " + _c("1;32", f) + f"   ({os.path.basename(d)})")
+    else:
+        warn("Run summary: no flag found automatically: read summary.md of each report")
+    if maybe:
+        warn("Possible flags with a prefix you did not give (rerun with -p <prefix>):")
+        for f, d in list(maybe.items())[:10]:
+            print("    " + _c("1;33", f) + f"   ({os.path.basename(d)})")
+    return ctxs
 
 
 def add_common_args(parser):

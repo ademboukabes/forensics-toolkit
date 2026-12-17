@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(HERE, "automation-scripts"))
 from archive import archive_scan  # noqa: E402
 from common import cryptotry  # noqa: E402
 from common.secrets import STORE  # noqa: E402
-from common.utils import add_common_args, bad, context_from_args, good, info, warn  # noqa: E402
+from common.utils import add_common_args, bad, context_from_args, good, info, run_recap, warn  # noqa: E402
 from coredump import coredump_scan  # noqa: E402
 from disk import disk_scan  # noqa: E402
 from memory import memory_scan  # noqa: E402
@@ -318,7 +318,7 @@ def final_pass(args):
     written = STORE.write(ctx.outdir)
     if counts:
         ctx.note(f"Secrets of the run -> {os.path.relpath(written[0], ctx.outdir)}")
-    ctx.write_summary()
+    ctx.write_summary(announce=False)
 
 
 def expand(targets, exclude):
@@ -375,6 +375,7 @@ def main():
         except KeyboardInterrupt:
             bad("interrupted")
             sys.exit(130)
+        run_recap()
 
 
 if __name__ == "__main__":
