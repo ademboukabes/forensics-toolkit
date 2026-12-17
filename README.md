@@ -40,14 +40,28 @@ ftk selftest      # generated challenges: every flag must be found
 
 **During the CTF:**
 
+Docker Desktop must be running.
+
 ```bash
-ftk prefix shellmates                 # once: the event's flag prefix
-ftk chall                             # pick the downloaded files -> ~/ctf/<name>/, analysed there
-cd ~/ctf/chall3
-ftk analyse capture.pcapng -p myctf   # auto triage + flag hunt, report in ./ftk-reports/
+ftk prefix shellmates                 # once: the event's flag prefix (no -p needed afterwards)
+ftk chall capture                     # finds capture.pcap in ~/Downloads -> ~/ctf/capture/, analysed there
+ftk chall                             # or: pick the downloaded files from a numbered list
+cd ~/ctf/capture
+ftk analyse .                         # analyse again (whole folder), report in ./ftk-reports/
+ftk analyse . -p otherctf             # a challenge using another flag format
+ftk analyse . -P S3cret               # a password you already know (archives, steghide, encrypted files)
 ftk shell                             # Linux shell with every tool, in this folder
 ftk run vol -f mem.raw windows.pslist # a single command
+open ftk-reports/index.html           # the full report in a browser
 ```
+
+### Reading the result
+
+The end of every run lists what was found:
+
+- **green**: flag candidates, with how they were hidden (`base64>zlib`, `caesar(shift 11)`, `xor(key ... 'bsides')`) and where;
+- **yellow**: possible flags, to check by hand: a prefix you did not give (`cspp{...}` while hunting `shellmates`: rerun with `-p cspp` to hunt it in every encoding), or a flag cut without its closing brace (`no closing brace`: the rest is in another packet, line or file);
+- nothing: read the notes of `summary.md` / `report.html`, then the files they point to. Every output is already extracted and decoded.
 
 Then open `ftk-reports/index.html` in a browser: every flag, every report (files extracted by an analysis listed under it), notes, images and output files, one click away. Same content in `summary.md` for the terminal.
 
@@ -86,14 +100,14 @@ Then open `ftk-reports/index.html` in a browser: every flag, every report (files
 | :--- | :--- |
 | `ftk build` | build the image (`ftk build --no-cache` for a full rebuild) |
 | `ftk shell [dir]` | interactive Linux shell, current folder (or `dir`) mounted on `/work` |
-| `ftk chall [files...] [options]` | lists your latest downloads, you pick the challenge files by number; they are copied to a new `~/ctf/<name>` folder and analysed there (`--move` to move them, `-n name` to skip the question) |
+| `ftk chall [names...] [options]` | finds each name in `~/Downloads` (exact, then start, then part of the name: `ftk chall capture` finds `capture.pcap`; a path works too); without a name, lists your latest downloads to pick by number. The files are copied to a new `~/ctf/<name>` folder and analysed there (`--move` to move them, `-n name` to choose the folder name; options after the names go to the analysis: `ftk chall capture -p cspp`) |
 | `ftk prefix <prefix>` | default flag prefix for the event (`ftk prefix shellmates`), used when no `-p` is given; `ftk prefix --clear` to remove |
 | `ftk analyse <files...> [options]` | run the toolkit, same options as below, reports in `./ftk-reports` |
 | `ftk run <cmd...>` | run one command in the container; piped input works (`cat x \| ftk run base64 -d`) |
 | `ftk doctor` | check all 50 tools and the Docker RAM |
 | `ftk selftest` | unit tests + generated challenges, checks every flag is found |
 | `ftk install` | symlink `ftk` into your PATH |
-| `ftk update` | `git pull` + rebuild |
+| `ftk update` | `git pull` + rebuild (only gets what is merged on GitHub) |
 
 The image contains, besides the toolkit: Sleuth Kit, Dissect, ewf-tools, photorec, Volatility 3, pypykatz, tshark, tcpflow, ngrep, scapy, zsteg, steghide, stegseek, sox, ffmpeg, ImageMagick, **Hayabusa** (EVTX + Sigma), RegRipper, regipy, python-evtx, oletools, pdf-parser, pdfid, oledump, **John the Ripper jumbo** (+ every `*2john`), **bkcrack**, yara and rockyou. Full list and details: [docker/README.md](docker/README.md).
 
@@ -134,18 +148,18 @@ When several files are analysed, a last report `secrets_run_<date>/` lists the s
 ftk-reports/
 ├── index.html            # every flag and report of the folder: open this first
 └── network_capture.pcapng_20261211-120000/
-├── report.html           # this file: flags, notes, images, links to every output
-├── summary.md            # flag candidates, notes, extracted artifacts, tool status
-├── summary.json          # same, machine readable
-├── protocol_hierarchy.txt
-├── http_requests.tsv
-├── dns_queries.tsv
-├── dns_exfil_<domain>.txt
-├── credentials.txt
-├── streams/              # followed TCP streams (text)
-├── streams_raw/          # every TCP / UDP flow as bytes, index.tsv, files/ found inside
-├── objects/http/         # exported files
-└── usb_keyboard.txt      # if a USB keyboard capture was found
+    ├── report.html           # this file: flags, notes, images, links to every output
+    ├── summary.md            # flag candidates, possible flags, notes, extracted artifacts, tool status
+    ├── summary.json          # same, machine readable
+    ├── protocol_hierarchy.txt
+    ├── http_requests.tsv
+    ├── dns_queries.tsv
+    ├── dns_exfil_<domain>.txt
+    ├── credentials.txt
+    ├── streams/              # followed TCP streams (text)
+    ├── streams_raw/          # every TCP / UDP flow as bytes, index.tsv, files/ found inside
+    ├── objects/http/         # exported files
+    └── usb_keyboard.txt      # if a USB keyboard capture was found
 ```
 
 ## Installation without Docker
@@ -223,6 +237,7 @@ python -m unittest discover -s tests -v      # unit tests only, no external tool
 - **Volatility 3** has no `netscan` for Windows XP/2003, and Linux/macOS dumps need matching symbol files.
 - **Automation is a first pass**: on hard challenges the flag is rarely found automatically, but every output is already extracted, decoded and sorted for manual analysis.
 - **Keys in memory**: AES decryption key schedules (OpenSSL `AES_set_decrypt_key`) are not searched, only encryption ones; AES-CTR / GCM data inside a dump needs its nonce. Raw keys held without a schedule are only found when they are written as text (`key = ...`).
+- **Flag hunt limits**: a repeating XOR key longer than `prefix{` (11 bytes for `shellmates{`) cannot be read off the prefix; Vigenère and other keyed ciphers are not tried; the known-prefix tricks only run for the prefixes given (`-p` / `ftk prefix`), other formats only show up as possible flags.
 - **Give related files together** (`ftk analyse case/` or several files): secrets are only shared within one run.
 - **Untested**: building the image on amd64 (Intel) hosts; Linux and macOS memory dumps.
 
