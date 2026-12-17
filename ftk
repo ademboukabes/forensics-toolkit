@@ -3,7 +3,9 @@
 #
 #   ftk build                 build the image (once, before the CTF)
 #   ftk shell [dir]           Linux shell with every tool, in the current dir (or dir)
+#   ftk chall [names...]      a download (or pick one) -> its own ~/ctf/<name> folder, analysed
 #   ftk analyse <files...>    auto triage + flag hunt, reports in ./ftk-reports
+#   ftk prefix [prefix]       show / set the default flag prefix (ftk prefix shellmates)
 #   ftk run <cmd...>          run one command, e.g. ftk run vol -f mem.raw windows.pslist
 #   ftk doctor                check every tool and Docker settings
 #   ftk selftest              generate challenges and check every flag is found
@@ -12,6 +14,9 @@
 set -euo pipefail
 
 IMAGE="${FTK_IMAGE:-ftk:latest}"
+CTF_DIR="${FTK_CTF_DIR:-$HOME/ctf}"
+DOWNLOADS="${FTK_DOWNLOADS:-$HOME/Downloads}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ftk"
 
 # resolve the repo dir even when called through a symlink (macOS has no readlink -f on old versions)
 src="${BASH_SOURCE[0]}"
@@ -78,6 +83,66 @@ map_args() {
   done
 }
 
+# default flag prefix (ftk prefix ...) added when no -p / -r is given
+with_prefix() {
+  PREFIXED=("$@")
+  local a
+  for a in "$@"; do
+    case "$a" in -p|--prefix|-r|--regex|--prefix=*|--regex=*) return;; esac
+  done
+  if [ -s "$CONFIG_DIR/prefix" ]; then
+    while read -r p; do [ -n "$p" ] && PREFIXED+=(-p "$p"); done < "$CONFIG_DIR/prefix"
+  fi
+}
+
+analyse() {
+  map_args "$@"
+  with_prefix "${MAPPED[@]}"
+  local out=(-o /work/ftk-reports) a
+  for a in "$@"; do [[ "$a" == "-o" || "$a" == "--out" ]] && out=(); done
+  drun "$PWD" python3 /opt/ftk/forensic.py ${out[@]+"${out[@]}"} "${PREFIXED[@]}"
+}
+
+# name of a challenge folder from a file name: "Lost Packets (1).zip" -> lost_packets
+chall_name() {
+  local n
+  n="$(basename "$1")"
+  n="${n%%.*}"
+  n="$(printf '%s' "$n" | sed -E 's/ ?\([0-9]+\)$//; s/[^A-Za-z0-9._-]+/_/g; s/^_+|_+$//g' | tr '[:upper:]' '[:lower:]')"
+  printf '%s' "${n:-challenge}"
+}
+
+# a name given to `ftk chall` that is not a path: look for it in the downloads
+# folder, exact name first, then case-insensitive with or without extension,
+# then names that start with it, then names that contain it.
+find_download() {
+  local want="$1" lw f base stem m=() level
+  [ -e "$DOWNLOADS/$want" ] && { printf '%s' "$DOWNLOADS/$want"; return 0; }
+  lw="$(printf '%s' "$want" | tr '[:upper:]' '[:lower:]')"
+  for level in exact prefix contains; do
+    m=()
+    while IFS= read -r f; do
+      case "$f" in .*|*.crdownload|*.part|*.download|*.tmp) continue ;; esac
+      base="$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]')"; stem="${base%.*}"
+      case "$level" in
+        exact)    [ "$base" = "$lw" ] || [ "$stem" = "$lw" ] && m+=("$DOWNLOADS/$f") ;;
+        prefix)   [[ "$base" == "$lw"* ]] && m+=("$DOWNLOADS/$f") ;;
+        contains) [[ "$base" == *"$lw"* ]] && m+=("$DOWNLOADS/$f") ;;
+      esac
+    done < <(ls -1t "$DOWNLOADS" 2>/dev/null)
+    if [ ${#m[@]} -eq 1 ]; then printf '%s' "${m[0]}"; return 0; fi
+    if [ ${#m[@]} -gt 1 ]; then
+      echo "${c_yel}[!]${c_off} '$want' matches several downloads:" >&2
+      for f in "${m[@]}"; do echo "      $(basename "$f")" >&2; done
+      if [ "$level" = exact ] && [ ${#m[@]} -le 4 ]; then
+        printf '%s' "${m[0]}"; return 0    # chall.zip + chall/ (extracted): most recent wins
+      fi
+      die "give the full name (ftk chall \"$(basename "${m[0]}")\")"
+    fi
+  done
+  die "not found: '$want' (not in the current folder nor in $DOWNLOADS)"
+}
+
 cmd="${1:-help}"; shift || true
 case "$cmd" in
   build)
@@ -97,10 +162,95 @@ case "$cmd" in
   analyse|analyze|scan)
     need_image
     [ $# -ge 1 ] || die "usage: ftk analyse <files or dirs...> [forensic options]"
-    map_args "$@"
-    out=(-o /work/ftk-reports)
-    for a in "$@"; do [[ "$a" == "-o" || "$a" == "--out" ]] && out=(); done
-    drun "$PWD" python3 /opt/ftk/forensic.py ${out[@]+"${out[@]}"} "${MAPPED[@]}"
+    analyse "$@"
+    ;;
+
+  prefix)
+    mkdir -p "$CONFIG_DIR"
+    if [ "${1:-}" = "--clear" ]; then
+      rm -f "$CONFIG_DIR/prefix"; info "default prefix cleared"
+    elif [ $# -ge 1 ]; then
+      printf '%s\n' "$@" > "$CONFIG_DIR/prefix"
+      info "default flag prefix: $* (used when no -p / -r is given; ftk prefix --clear to remove)"
+    elif [ -s "$CONFIG_DIR/prefix" ]; then
+      info "default flag prefix: $(tr '\n' ' ' < "$CONFIG_DIR/prefix")"
+    else
+      info "no default prefix (built-in list: flag ctf shellmates htb ...). Set one: ftk prefix <prefix>"
+    fi
+    ;;
+
+  chall|new)
+    # ftk chall [-n name] [--move] [files...] [-- analyse options]
+    need_image
+    name=""; move=0; files=(); opts=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -n|--name) name="${2:-}"; shift 2 ;;
+        --move) move=1; shift ;;
+        --) shift; opts=("$@"); break ;;
+        -*) opts=("$@"); break ;;
+        *) files+=("$1"); shift ;;
+      esac
+    done
+    if [ ${#files[@]} -eq 0 ]; then
+      [ -d "$DOWNLOADS" ] || die "no downloads folder ($DOWNLOADS): give the files, or set FTK_DOWNLOADS"
+      recent=()
+      while IFS= read -r f; do
+        case "$f" in .*|*.crdownload|*.part|*.download|*.tmp) continue ;; esac
+        recent+=("$DOWNLOADS/$f")
+        [ ${#recent[@]} -ge 15 ] && break
+      done < <(ls -1t "$DOWNLOADS")
+      [ ${#recent[@]} -gt 0 ] || die "$DOWNLOADS is empty"
+      echo "Latest downloads ($DOWNLOADS):" >&2
+      for i in "${!recent[@]}"; do
+        printf '  %2d) %-50s %6s  %s\n' $((i + 1)) "$(basename "${recent[$i]}")" \
+          "$(du -sh "${recent[$i]}" 2>/dev/null | cut -f1)" \
+          "$(date -r "${recent[$i]}" '+%d/%m %H:%M' 2>/dev/null || true)" >&2
+      done
+      printf 'Challenge files, numbers separated by spaces [1]: ' >&2
+      read -r picks < /dev/tty || picks=""
+      for n in ${picks:-1}; do
+        [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le ${#recent[@]} ] || die "invalid choice: $n"
+        files+=("${recent[$((n - 1))]}")
+      done
+    fi
+    resolved=()
+    for f in "${files[@]}"; do
+      if [ -e "$f" ]; then resolved+=("$f"); continue; fi
+      found="$(find_download "$f")" || exit 1
+      resolved+=("$found")
+    done
+    files=("${resolved[@]}")
+    if [ -z "$name" ]; then
+      name="$(chall_name "${files[0]}")"
+      if [ -t 0 ]; then
+        printf 'Challenge name [%s]: ' "$name" >&2
+        read -r answer < /dev/tty || answer=""
+        [ -n "$answer" ] && name="$(chall_name "$answer")"
+      fi
+    fi
+    dir="$CTF_DIR/$name"; k=2
+    while [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; do dir="$CTF_DIR/$name-$k"; k=$((k + 1)); done
+    mkdir -p "$dir"
+    if [ ${#files[@]} -eq 1 ] && [ -d "${files[0]}" ]; then
+      # a downloaded folder: its content becomes the challenge folder
+      cp -R "${files[0]}/." "$dir/"
+      [ "$move" -eq 1 ] && rm -rf "${files[0]}"
+    else
+      for f in "${files[@]}"; do
+        if [ "$move" -eq 1 ]; then mv "$f" "$dir/"; else cp -R "$f" "$dir/"; fi
+      done
+    fi
+    info "challenge folder: $dir ($([ "$move" -eq 1 ] && echo moved || echo copied) ${#files[@]} file(s))"
+    cd "$dir"
+    analyse . ${opts[@]+"${opts[@]}"} || true
+    echo >&2
+    info "folder:  cd $dir"
+    if [ -f "$dir/ftk-reports/index.html" ]; then
+      info "report:  open $dir/ftk-reports/index.html"
+    else
+      info "reports: open $dir/ftk-reports"
+    fi
     ;;
 
   run|exec)
@@ -153,7 +303,7 @@ case "$cmd" in
     ;;
 
   help|-h|--help)
-    sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     ;;
 
   *)

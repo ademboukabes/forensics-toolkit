@@ -14,6 +14,9 @@ import threading
 import time
 from datetime import datetime
 
+from common import encodings, htmlreport  # noqa: E402
+from common.secrets import STORE
+
 DEFAULT_PREFIXES = ["flag", "ctf", "shellmates", "htb", "thm", "picoctf", "ductf", "csawctf"]
 
 # ---------------------------------------------------------------------------
@@ -53,6 +56,9 @@ def bad(msg):
 # ---------------------------------------------------------------------------
 
 
+RUN_CONTEXTS = []   # every Context of this process, for the end-of-run recap
+
+
 def build_flag_regex(prefixes=None, custom_regex=None):
     """Compile the flag regex (str) and its bytes twin.
 
@@ -66,6 +72,39 @@ def build_flag_regex(prefixes=None, custom_regex=None):
         alt = "|".join(re.escape(p) for p in prefixes)
         pattern = r"(?i)(?:%s)\{[^\s{}]{1,200}\}" % alt
     return re.compile(pattern), re.compile(pattern.encode())
+
+
+# Flags whose prefix was not given (-p forgotten, unusual format): word{...}
+# with a flag-like body. Kept apart from the real candidates.
+GENERIC_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_\\$@.#%-])([A-Za-z][A-Za-z0-9]{2,15})\{([A-Za-z0-9_!?@#&*+.\-]{5,100})\}")
+_GENERIC_STOP = {"textbf", "textit", "emph", "section", "subsection", "label", "ref", "cite", "begin", "end",
+                 "url", "href", "include", "input", "mathrm", "frac", "item", "color", "style", "class",
+                 "function", "return", "struct", "enum", "union", "if", "else", "for", "while", "do", "try",
+                 "catch", "switch", "case", "lambda", "env", "var", "let", "const", "self", "this", "new"}
+
+
+def generic_flags(text, known_re=None, limit=50):
+    """Unknown-prefix flag lookalikes in text (plain only): list of strings."""
+    out = []
+    for m in GENERIC_FLAG_RE.finditer(text):
+        prefix, body = m.group(1), m.group(2)
+        if prefix.lower() in _GENERIC_STOP:
+            continue
+        # a flag body has words joined by _ / -, or mixes letters and digits (leet)
+        if not ("_" in body or "-" in body or (re.search(r"[A-Za-z]", body) and re.search(r"\d", body))):
+            continue
+        if body.strip("_-.") == "" or len(set(body)) < 4:
+            continue
+        flag = m.group(0)
+        # a known flag, or its rot13 / reversed form (already reported decoded)
+        if known_re is not None and (known_re.fullmatch(flag) or known_re.fullmatch(codecs.encode(flag, "rot13"))
+                                     or known_re.search(flag[::-1])):
+            continue
+        if flag not in out:
+            out.append(flag)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def xor_needles(prefixes):
@@ -115,8 +154,10 @@ def xor_known_prefix(data, needles, flag_re_bytes, window=260):
             chunk = data[i:i + window].translate(_XOR_TABLES[key])
             m = flag_re_bytes.match(chunk)
             # random data matches a short XORed prefix now and then: a real flag is
-            # printable text, a chance match is followed by binary garbage
-            if m and not m.group(0).translate(None, _FLAG_CHARS):
+            # printable text, a chance match is followed by binary garbage. XOR 0x20
+            # only swaps the case of text: ask a flag-like body there too.
+            if m and not m.group(0).translate(None, _FLAG_CHARS) \
+                    and (key != 0x20 or encodings._flag_like(m.group(0), len(needle), min_body=3)):
                 found.append((key, m.group(0)))
     return found
 
@@ -178,10 +219,18 @@ def _decode_candidates(text):
         if not raw or raw in seen:
             return None
         seen.add(raw)
+        z = encodings.inflate(raw)
+        if z and z[1]:
+            return emit(f"{kind}>{z[0]}", z[1], xor_ok)
         if _printable_ratio(raw) > 0.85:
             return (kind, raw.decode("latin-1"))
+        # UTF-16LE text (Windows: powershell -enc, registry, .NET strings)
+        if len(raw) >= 8 and raw[1::2].count(0) >= len(raw) // 2 * 0.9 and _printable_ratio(raw[::2]) > 0.85:
+            return (f"{kind}>utf16", raw.decode("utf-16le", errors="replace"))
         if xor_ok and XOR_BLOB_MIN <= len(raw) <= XOR_BLOB_MAX and xor_budget[0] >= len(raw):
             xor_budget[0] -= len(raw)
+            # binary as is: the known-prefix XOR passes of the hunt need it
+            xored.append((kind, raw.decode("latin-1")))
             for key, out in _xor_printable_keys(raw):
                 xored.append((f"{kind}>xor(0x{key:02x})", out.decode("latin-1")))
         return None
@@ -223,7 +272,26 @@ def _decode_candidates(text):
                 yield r
         except (binascii.Error, ValueError):
             pass
+    # hex with separators, decimal / octal / binary bytes, URL / HTML escapes,
+    # ascii85 / base85 / base58, written morse, reversed base64
+    for kind, raw in encodings.structural_layers(text):
+        r = emit(kind, raw, xor_ok=kind in ("hex", "binary"))
+        if r:
+            yield r
     yield from xored
+
+
+def _xor_hunt(raw, needles, flag_re_bytes):
+    """(label, flag) for flags XORed with a single-byte or repeating key."""
+    out = [(f"xor(0x{key:02x})", flag) for key, flag in xor_known_prefix(raw, needles, flag_re_bytes)]
+    # repeating-key XOR, the prefix giving the key
+    xr = encodings.xor_repeating(raw, needles, flag_re_bytes)
+    if not xr and _printable_ratio_fast(raw) < 0.85:
+        xr = encodings.xor_repeating_full_prefix(raw, needles, flag_re_bytes)
+    for key, flag in xr:
+        out.append((f"xor(key {key.hex()}" + (f" '{key.decode()}'" if all(32 < b < 127 for b in key) else "")
+                    + ")", flag))
+    return [(label, flag.decode("latin-1")) for label, flag in out]
 
 
 def hunt_text(text, flag_re, source, depth=2, needles=None):
@@ -246,15 +314,32 @@ def hunt_text(text, flag_re, source, depth=2, needles=None):
         add(m.group(0), "reversed")
     if needles:
         fb = re.compile(flag_re.pattern.encode(), flag_re.flags & re.IGNORECASE)
-        for key, flag in xor_known_prefix(text.encode("latin-1", errors="ignore"), needles, fb):
-            add(flag.decode("latin-1"), f"xor(0x{key:02x})")
+        raw = text.encode("latin-1", errors="ignore")
+        for label, flag in _xor_hunt(raw, needles, fb):
+            add(flag, label)
+        # the prefix written in another alphabet: Caesar, atbash, rot47,
+        # one character per line, UTF-16, unicode lookalikes
+        for enc, view in encodings.prefix_views(text, needles):
+            for m in flag_re.finditer(view):
+                add(m.group(0), enc)
 
     if depth > 0:
+        fb = re.compile(flag_re.pattern.encode(), flag_re.flags & re.IGNORECASE) if needles else None
         for enc, decoded in _decode_candidates(text):
+            raw = decoded.encode("latin-1", errors="ignore")
+            if _printable_ratio_fast(raw[:4096]) < 0.85:
+                # a binary layer: only a XOR (known prefix) can hide text in it
+                if needles:
+                    for label, flag in _xor_hunt(raw, needles, fb):
+                        add(flag, f"{enc}>{label}")
+                continue
             for f in hunt_text(decoded, flag_re, source, depth - 1, needles):
                 f["encoding"] = enc if f["encoding"] == "plain" else f"{enc}>{f['encoding']}"
                 found.append(f)
     return found
+
+
+REPEATING_XOR_MAX = 512 * 1024 * 1024
 
 
 def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024, needles=None):
@@ -269,6 +354,11 @@ def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024, nee
     # Build a UTF-16LE version of the regex by searching on bytes with \x00 removed
     # from candidate windows. Simpler & robust: decode utf-16le windows separately.
     overlap = 512
+    try:
+        # repeating-key XOR costs a few passes per chunk: not on huge dumps
+        repeating = bool(needles) and os.path.getsize(path) <= REPEATING_XOR_MAX
+    except OSError:
+        repeating = False
     try:
         with open(path, "rb") as fh:
             prev = b""
@@ -287,16 +377,23 @@ def hunt_file(path, flag_re_bytes, source=None, chunk_size=16 * 1024 * 1024, nee
                     if v not in seen:
                         seen.add(v)
                         found.append({"flag": v, "source": source, "encoding": f"xor(0x{key:02x})"})
-                for align in (0, 1):
-                    try:
-                        u = data[align:].decode("utf-16le", errors="ignore").encode("latin-1", errors="ignore")
-                    except Exception:
-                        continue
-                    for m in flag_re_bytes.finditer(u):
-                        v = m.group(0).decode("latin-1")
+                if repeating:
+                    for key, flag in encodings.xor_repeating(data, needles, flag_re_bytes):
+                        v = flag.decode("latin-1")
                         if v not in seen:
                             seen.add(v)
-                            found.append({"flag": v, "source": source, "encoding": "utf-16le"})
+                            found.append({"flag": v, "source": source, "encoding": f"xor(key {key.hex()})"})
+                for codec in ("utf-16le", "utf-16be"):
+                    for align in (0, 1):
+                        try:
+                            u = data[align:].decode(codec, errors="ignore").encode("latin-1", errors="ignore")
+                        except Exception:
+                            continue
+                        for m in flag_re_bytes.finditer(u):
+                            v = m.group(0).decode("latin-1")
+                            if v not in seen:
+                                seen.add(v)
+                                found.append({"flag": v, "source": source, "encoding": codec})
                 prev = data[-overlap:]
     except OSError as e:
         warn(f"Cannot read {path}: {e}")
@@ -351,13 +448,28 @@ class Context:
         self.jobs = max(1, jobs)
         self.quiet = quiet
         self.passwords = list(passwords or [])
+        for p in self.passwords:
+            STORE.add("password", p, "command line (--password)", 5)
+        # challenge authors often reuse the event name as a password
+        for p in prefixes or []:
+            if len(p) >= 4:
+                for v in dict.fromkeys((p, p.lower(), p.capitalize(), p.upper())):
+                    STORE.add("password", v, "flag prefix (-p)", 1)
+        self.partial_re = None
+        if prefixes and not flag_regex:
+            alt = "|".join(re.escape(p) for p in prefixes)
+            self.partial_re = re.compile(r"(?i)(?:%s)\{[^\s{}]{4,200}" % alt)
         self.children = []  # extracted/carved files to send to their own module
+        self.locked = []    # what stayed closed for lack of a secret: archive, steghide, tls
         self.flags = []
+        self.maybe = []     # flag lookalikes with an unknown prefix
+        self.generic = not flag_regex
         self.notes = []
         self.artifacts = []
         self.tools = {}  # tool label -> status
         self._lock = threading.Lock()
         self.started = time.time()
+        RUN_CONTEXTS.append(self)
 
     # -- paths -------------------------------------------------------------
     def path(self, *parts):
@@ -394,8 +506,59 @@ class Context:
         with self._lock:
             self.children.append(path)
 
-    def hunt(self, text, source):
+    def add_maybe(self, text, source):
+        if not self.generic:
+            return
+        # a lookalike that decodes to a real flag (Caesar, atbash...) is that flag, encoded
+        found = [f for f in generic_flags(text, self.flag_re)
+                 if not hunt_text(f, self.flag_re, "", depth=0, needles=self.xor_needles)]
+        if not found:
+            return
+        with self._lock:
+            known = {m["flag"] for m in self.maybe}
+            for flag in found:
+                if flag not in known and len(self.maybe) < 50:
+                    known.add(flag)
+                    self.maybe.append({"flag": flag, "source": source})
+                    info(f"possible flag (unknown prefix): {flag}  in {source}")
+
+    def open_maybe(self):
+        """Possible flags, minus the cut ones a complete flag already explains."""
+        found = [f["flag"].lower() for f in self.flags]
+        return [m for m in self.maybe
+                if not (m.get("partial") and any(f.startswith(m["flag"].lower()) for f in found))]
+
+    def add_partial(self, text, source):
+        """`prefix{...` with no closing brace: a flag cut in two, or split
+        across packets / lines. Reported with the possible flags."""
+        if self.partial_re is None or "{" not in text:
+            return
+        for n, m in enumerate(self.partial_re.finditer(text)):
+            if n >= 20:
+                break
+            end = m.end()
+            if end < len(text) and text[end] == "}":
+                continue
+            flag = m.group(0)
+            with self._lock:
+                if any(x["flag"] == flag for x in self.maybe) or len(self.maybe) >= 50:
+                    continue
+                self.maybe.append({"flag": flag, "source": source, "partial": True})
+            info(f"partial flag (no closing brace): {flag}  in {source}")
+
+    def hunt(self, text, source, harvest=True):
         self.add_flags(hunt_text(text, self.flag_re, source, needles=self.xor_needles))
+        self.add_maybe(text, source)
+        self.add_partial(text, source)
+        # base64 / hex layers hiding a flag with an unknown prefix
+        if self.generic and len(text) <= 2 * 1024 * 1024:
+            for kind, decoded in _decode_candidates(text):
+                if "xor" in kind:
+                    continue
+                for flag in generic_flags(decoded, self.flag_re, limit=5):
+                    self.add_maybe(flag, f"{source} ({kind})")
+        if harvest:
+            STORE.harvest(text, f"{os.path.basename(self.target)}: {source}")
 
     def hunt_bytes(self, data, source, xor_max=64 * 1024):
         """Hunt in raw bytes: as text (encodings, known-prefix XOR) and, when the
@@ -416,7 +579,9 @@ class Context:
         try:
             if os.path.getsize(path) <= decode_max:
                 with open(path, "rb") as fh:
-                    self.hunt(fh.read().decode("latin-1"), source)
+                    data = fh.read()
+                # secrets are read from text files; binaries go through `strings` first
+                self.hunt(data.decode("latin-1"), source, harvest=_printable_ratio_fast(data[:4096]) > 0.9)
         except OSError:
             pass
 
@@ -462,13 +627,15 @@ class Context:
         return rc, out
 
     # -- reporting -----------------------------------------------------------
-    def write_summary(self):
+    def write_summary(self, announce=True):
         elapsed = round(time.time() - self.started, 1)
         data = {
             "target": self.target,
             "module": self.module,
             "elapsed_seconds": elapsed,
+            "finished": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "flags": self.flags,
+            "possible_flags": self.open_maybe(),
             "notes": self.notes,
             "artifacts": self.artifacts,
             "tools": self.tools,
@@ -484,6 +651,11 @@ class Context:
                 lines.append(f"- `{f['flag']}`: {f['encoding']} in `{f['source']}`")
         else:
             lines.append("- none found automatically")
+        maybe = self.open_maybe()
+        if maybe:
+            lines += ["", "## Possible flags (prefix not given, or flag cut without its closing brace)"]
+            lines += [f"- `{m['flag']}`{' (no closing brace)' if m.get('partial') else ''} in `{m['source']}`"
+                      for m in maybe]
         lines += ["", "## Notes"] + ([f"- {n}" for n in self.notes] or ["- none"])
         lines += ["", "## Extracted artifacts"]
         lines += [f"- `{a['path']}` {a['desc']}" for a in self.artifacts] or ["- none"]
@@ -491,10 +663,17 @@ class Context:
         lines += [f"| {k} | {v} |" for k, v in sorted(self.tools.items())]
         with open(self.path("summary.md"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
+        try:
+            htmlreport.write_report(data, self.outdir)
+            htmlreport.write_index(os.path.dirname(self.outdir))
+        except OSError as e:
+            warn(f"HTML report not written: {e}")
 
         print()
         good(f"Report: {self.outdir}/summary.md  ({elapsed}s)")
-        if self.flags:
+        if not announce:
+            pass
+        elif self.flags:
             uniq = []
             for f in self.flags:
                 if f["flag"] not in uniq:
@@ -504,10 +683,55 @@ class Context:
                 print("    " + _c("1;32", u))
         else:
             warn("No flag found automatically: check the notes and raw outputs.")
+        other = [m for m in self.open_maybe() if m["flag"] not in {f["flag"] for f in self.flags}]
+        if other and announce:
+            warn("Possible flags: a prefix you did not give (rerun with -p <prefix>), or a flag cut in pieces:")
+            for m in other[:10]:
+                print("    " + _c("1;33", m["flag"]) + ("   (no closing brace: look for the rest)"
+                                                       if m.get("partial") else ""))
         missing = [k for k, v in self.tools.items() if v.startswith("missing")]
         if missing:
             warn("Missing tools: " + ", ".join(sorted(missing)))
         return data
+
+
+def run_recap(out=None):
+    """End of a multi-report run: every flag and lookalike in one place."""
+    ctxs = [c for c in RUN_CONTEXTS if c.flags or c.maybe]
+    if len(RUN_CONTEXTS) < 2:
+        if out and os.path.isdir(out):
+            try:
+                htmlreport.write_index(out, rerender=True)
+            except OSError:
+                pass
+        return
+    print()
+    flags, maybe = {}, {}
+    for c in RUN_CONTEXTS:
+        for f in c.flags:
+            flags.setdefault(f["flag"], c.outdir)
+        for m in c.open_maybe():
+            if m["flag"] not in flags:
+                maybe.setdefault(m["flag"], c.outdir)
+    low = [f.lower() for f in flags]
+    maybe = {k: v for k, v in maybe.items() if k not in flags and not any(f.startswith(k.lower()) for f in low)}
+    if flags:
+        good(f"Run summary: {len(flags)} flag candidate(s)")
+        for f, d in flags.items():
+            print("    " + _c("1;32", f) + f"   ({os.path.basename(d)})")
+    else:
+        warn("Run summary: no flag found automatically: read summary.md of each report")
+    if maybe:
+        warn("Possible flags: a prefix you did not give (rerun with -p <prefix>), or a flag cut in pieces:")
+        for f, d in list(maybe.items())[:10]:
+            print("    " + _c("1;33", f) + f"   ({os.path.basename(d)})")
+    if out and os.path.isdir(out):
+        try:
+            htmlreport.write_index(out, rerender=True)
+            info(f"Open in a browser: {os.path.join(os.path.abspath(out), 'index.html')}")
+        except OSError as e:
+            warn(f"HTML index not written: {e}")
+    return ctxs
 
 
 def add_common_args(parser):

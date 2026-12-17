@@ -5,7 +5,10 @@
   PNG IEND / JPEG EOI / GIF trailer.
 - binwalk scan + extraction, zsteg -a (PNG/BMP).
 - steghide with an empty password, stegseek seed check + wordlist crack (JPEG/BMP/WAV/AU).
-- Bit-plane images and raw LSB streams (needs Pillow), audio spectrogram (sox).
+- PNG repair: signature, size hidden by an edited IHDR (from the CRC or the pixel
+  data), chunk names, CRCs, IEND; text and unknown chunks extracted.
+- Bit-plane images and raw LSB streams (needs Pillow), QR codes / barcodes (zbar).
+- Audio: spectrogram (sox), morse, DTMF, SSTV images, radio modulations (multimon-ng).
 - Flag hunting everywhere.
 """
 
@@ -16,6 +19,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from common.secrets import STORE  # noqa: E402
+from steganography import audio, pngfix  # noqa: E402
 from common.utils import (add_common_args, binwalk_extract_cmd, context_from_args, extract_strings,  # noqa: E402
                           find_wordlist, hunt_dir, warn)
 
@@ -28,7 +33,7 @@ AUDIO_EXT = {"wav", "mp3", "flac", "ogg", "au", "aiff", "m4a"}
 def kind(path):
     with open(path, "rb") as fh:
         head = fh.read(16)
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+    if head.startswith(b"\x89PNG\r\n\x1a\n") or head[12:16] == b"IHDR":   # damaged signature too
         return "png"
     if head.startswith(b"\xff\xd8\xff"):
         return "jpg"
@@ -152,6 +157,7 @@ def scan(ctx):
 
     if k == "png":
         ctx.run("pngcheck", ["pngcheck", "-vtp7f", t], "pngcheck.txt")
+        pngfix.scan(ctx)
     trailing_data(ctx, k)
 
     ctx.run("binwalk", ["binwalk", t], "binwalk.txt")
@@ -172,7 +178,8 @@ def scan(ctx):
             ctx.note("steghide extracted data with an EMPTY password -> steghide_emptypass.out")
             ctx.artifact(out, "steghide, empty password")
             ctx.hunt_path(out, "steghide_emptypass.out")
-        elif steghide_given_passwords(ctx, t):
+            ctx.add_child(out)
+        elif steghide_try(ctx, t, list(ctx.passwords) + STORE.passwords()):
             pass
         else:
             ctx.run("stegseek seed", ["stegseek", "--seed", "-sf", t], "stegseek_seed.txt")
@@ -185,8 +192,12 @@ def scan(ctx):
                     ctx.note("stegseek cracked the passphrase -> stegseek.out (see stegseek.txt)")
                     ctx.artifact(out, "stegseek")
                     ctx.hunt_path(out, "stegseek.out")
+                    ctx.add_child(out)
+                else:
+                    ctx.locked.append("steghide")
             else:
                 warn("No wordlist found for stegseek (use -w /path/rockyou.txt)")
+                ctx.locked.append("steghide")
 
     if k in AUDIO_EXT:
         spec = ctx.path("spectrogram.png")
@@ -195,21 +206,62 @@ def scan(ctx):
         if os.path.isfile(spec):
             ctx.note("Spectrogram -> spectrogram.png (look for text/QR code)")
             ctx.artifact(spec, "audio spectrogram")
+            qr_codes(ctx, spec, "spectrogram.png")
+        audio.scan(ctx)
 
+    if k in ("png", "jpg", "gif", "bmp"):
+        qr_codes(ctx, t, "image")
+        ocr(ctx, t)
     pillow_analysis(ctx, k)
     return ctx.write_summary()
 
 
-def steghide_given_passwords(ctx, t):
-    """Try the passwords given with --password. True if one works."""
-    for i, pw in enumerate(p for p in ctx.passwords if p):
+def qr_codes(ctx, path, label):
+    """QR codes and barcodes in an image (zbarimg)."""
+    rc, out = ctx.run(f"zbarimg ({label})", ["zbarimg", "--raw", "-q", path],
+                      "zbarimg.txt" if label == "image" else f"zbarimg_{label}.txt")
+    if rc == 0 and out.strip():
+        text = out.strip()
+        ctx.note(f"QR code / barcode in {label}: {text[:200]}")
+
+
+OCR_MAX_PIXELS = 8_000_000
+
+
+def ocr(ctx, path):
+    """Text drawn in the image (tesseract), hunted as read and with the usual OCR slips undone."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            if im.size[0] * im.size[1] > OCR_MAX_PIXELS:
+                return
+    except Exception:  # noqa: BLE001 - unreadable image: nothing to read
+        return
+    rc, out = ctx.run("tesseract (ocr)", ["tesseract", path, "-", "--psm", "3"], "ocr.txt", hunt=False)
+    text = (out or "").split("\n--- stderr")[0].strip()
+    if rc != 0 or sum(c.isalnum() for c in text) < 4:
+        return
+    ctx.note("Text in the image (OCR): " + " ".join(text.split())[:200])
+    ctx.hunt(text, "ocr.txt")
+    squeezed = "".join(text.split())
+    ctx.hunt(squeezed, "ocr.txt (spaces removed)")
+    ctx.hunt(squeezed.translate(str.maketrans("()[]", "{}{}")), "ocr.txt (brackets read as braces)")
+
+
+MAX_STEGHIDE_TRIES = 150
+
+
+def steghide_try(ctx, t, passwords):
+    """Try passwords given with --password or found in the run. True if one works."""
+    for i, pw in enumerate(list(dict.fromkeys(p for p in passwords if p))[:MAX_STEGHIDE_TRIES]):
         out = ctx.path(f"steghide_password{i + 1}.out")
-        rc, _ = ctx.run(f"steghide (--password #{i + 1})",
-                        ["steghide", "extract", "-sf", t, "-p", pw, "-xf", out, "-f"], None)
+        rc, _ = ctx.run(f"steghide (password #{i + 1})",
+                        ["steghide", "extract", "-sf", t, "-p", pw, "-xf", out, "-f"], None, hunt=False)
         if rc == 0 and os.path.isfile(out):
-            ctx.note(f"steghide extracted data with the given password #{i + 1} -> {os.path.basename(out)}")
-            ctx.artifact(out, "steghide, given password")
+            ctx.note(f"steghide extracted data with the password '{pw}' -> {os.path.basename(out)}")
+            ctx.artifact(out, "steghide, known password")
             ctx.hunt_path(out, os.path.basename(out))
+            ctx.add_child(out)
             return True
     return False
 
